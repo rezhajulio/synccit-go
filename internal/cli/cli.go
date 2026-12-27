@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -119,9 +120,10 @@ func runServeWithContext(ctx context.Context, onShutdown func(), args []string, 
 	}
 	defer ln.Close()
 
+	logger := slog.New(slog.NewTextHandler(errOut, nil))
 	server := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           api.NewServer(st, cfg.AllowRegistration).Handler(),
+		Handler:           api.NewServer(st, cfg.AllowRegistration, api.WithLogger(logger)).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -292,6 +294,7 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 		fmt.Fprint(errOut, usageText)
 		return 2
 	}
+	ctx := context.Background()
 	sub := args[0]
 	rest := args[1:]
 
@@ -326,7 +329,7 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 			if st == nil {
 				return 1
 			}
-			_, err := st.GetUserByUsername(username)
+			_, err := st.GetUserByUsername(ctx, username)
 			if err == nil {
 				fmt.Fprintln(errOut, "username already exists")
 				return 1
@@ -350,7 +353,7 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 			if st == nil {
 				return 1
 			}
-			_, err := st.GetUserByUsername(username)
+			_, err := st.GetUserByUsername(ctx, username)
 			if err == nil {
 				fmt.Fprintln(errOut, "username already exists")
 				return 1
@@ -365,7 +368,7 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "hash password: %v\n", err)
 			return 1
 		}
-		id, err := st.CreateUser(username, hash, email, time.Now().Unix(), "cli", "")
+		id, err := st.CreateUser(ctx, username, hash, email, time.Now().Unix(), "cli", "")
 		if err != nil {
 			if store.IsUniqueViolation(err) {
 				fmt.Fprintln(errOut, "username already exists")
@@ -383,7 +386,7 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 			return 1
 		}
 		defer st.Close()
-		users, err := st.ListUsers()
+		users, err := st.ListUsers(ctx)
 		if err != nil {
 			fmt.Fprintf(errOut, "list users: %v\n", err)
 			return 1
@@ -414,7 +417,7 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 			return 1
 		}
 		defer st.Close()
-		u, err := st.GetUserByUsername(username)
+		u, err := st.GetUserByUsername(ctx, username)
 		if errors.Is(err, store.ErrNotFound) {
 			fmt.Fprintln(errOut, "user not found")
 			return 1
@@ -437,7 +440,7 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "hash password: %v\n", err)
 			return 1
 		}
-		if err := st.UpdatePasswordAndRevokeLogins(u.ID, hash); err != nil {
+		if err := st.UpdatePasswordAndRevokeLogins(ctx, u.ID, hash); err != nil {
 			fmt.Fprintf(errOut, "update password: %v\n", err)
 			return 1
 		}
@@ -455,7 +458,7 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 			return 1
 		}
 		defer st.Close()
-		u, err := st.GetUserByUsername(username)
+		u, err := st.GetUserByUsername(ctx, username)
 		if errors.Is(err, store.ErrNotFound) {
 			fmt.Fprintln(errOut, "user not found")
 			return 1
@@ -464,7 +467,7 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "lookup user: %v\n", err)
 			return 1
 		}
-		if err := st.DeleteUserCascade(u.ID); err != nil {
+		if err := st.DeleteUserCascade(ctx, u.ID); err != nil {
 			fmt.Fprintf(errOut, "delete user: %v\n", err)
 			return 1
 		}
@@ -482,6 +485,7 @@ func runDevice(args []string, out, errOut io.Writer) int {
 		fmt.Fprint(errOut, usageText)
 		return 2
 	}
+	ctx := context.Background()
 	sub := args[0]
 	rest := args[1:]
 
@@ -498,7 +502,7 @@ func runDevice(args []string, out, errOut io.Writer) int {
 			return 1
 		}
 		defer st.Close()
-		u, err := st.GetUserByUsername(username)
+		u, err := st.GetUserByUsername(ctx, username)
 		if errors.Is(err, store.ErrNotFound) {
 			fmt.Fprintln(errOut, "user not found")
 			return 1
@@ -515,7 +519,7 @@ func runDevice(args []string, out, errOut io.Writer) int {
 				fmt.Fprintf(errOut, "generate code: %v\n", err)
 				return 1
 			}
-			err = st.InsertAuthCode(u.ID, u.Username, code, deviceName, time.Now().Unix(), "cli")
+			err = st.InsertAuthCode(ctx, u.ID, u.Username, code, deviceName, time.Now().Unix(), "cli")
 			if err == nil {
 				break
 			}
@@ -542,7 +546,7 @@ func runDevice(args []string, out, errOut io.Writer) int {
 			return 1
 		}
 		defer st.Close()
-		if _, err := st.GetUserByUsername(username); err != nil {
+		if _, err := st.GetUserByUsername(ctx, username); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				fmt.Fprintln(errOut, "user not found")
 			} else {
@@ -550,7 +554,7 @@ func runDevice(args []string, out, errOut io.Writer) int {
 			}
 			return 1
 		}
-		codes, err := st.ListAuthCodesByUsername(username)
+		codes, err := st.ListAuthCodesByUsername(ctx, username)
 		if err != nil {
 			fmt.Fprintf(errOut, "list devices: %v\n", err)
 			return 1
@@ -572,7 +576,7 @@ func runDevice(args []string, out, errOut io.Writer) int {
 			return 1
 		}
 		defer st.Close()
-		u, err := st.GetUserByUsername(username)
+		u, err := st.GetUserByUsername(ctx, username)
 		if errors.Is(err, store.ErrNotFound) {
 			fmt.Fprintln(errOut, "user not found")
 			return 1
@@ -581,7 +585,7 @@ func runDevice(args []string, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "lookup user: %v\n", err)
 			return 1
 		}
-		n, err := st.DeleteAuthCode(u.ID, u.Username, code)
+		n, err := st.DeleteAuthCode(ctx, u.ID, u.Username, code)
 		if err != nil {
 			fmt.Fprintf(errOut, "revoke device: %v\n", err)
 			return 1

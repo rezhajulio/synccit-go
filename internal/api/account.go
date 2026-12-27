@@ -45,10 +45,20 @@ func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
 	if token == "" {
 		token = req.Auth
 	}
-	userID, err := s.store.FindLoginUser(req.Username, token)
-	if err != nil {
+	sess, err := s.store.FindLoginSession(r.Context(), req.Username, token)
+	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, f, "not authorized")
 		return
+	}
+	if err != nil {
+		s.writeStoreError(w, f, "find login session failed", "FindLoginSession", err)
+		return
+	}
+	now := s.nowUnix()
+	if sess.LastLogin == 0 || now-sess.LastLogin >= activityTouchInterval {
+		if touchErr := s.store.TouchLoginUsage(r.Context(), sess.ID, sess.UserID, now, remoteIP(r)); touchErr != nil {
+			s.logger.Warn("touch login usage failed", "op", "TouchLoginUsage", "err", touchErr)
+		}
 	}
 
 	switch req.Mode {
@@ -57,24 +67,24 @@ func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
 			writeErrorStatus(w, http.StatusRequestEntityTooLarge, f, "too many devices")
 			return
 		}
-		for _, code := range req.Devices {
-			// The original ignores per-row success/failure here.
-			_, _ = s.store.DeleteAuthCode(userID, req.Username, code)
+		if _, err := s.store.DeleteAuthCodes(r.Context(), sess.UserID, req.Username, req.Devices); err != nil {
+			// The original ignores delete errors in the wire response; log at Warn.
+			s.logger.Warn("delete auth codes failed", "op", "DeleteAuthCodes", "err", err)
 		}
 		// Yes, the original really does answer "N links updated" for a
 		// device delete — copy-paste quirk preserved for compatibility.
 		writeSuccess(w, f, fmt.Sprintf("%d links updated", len(req.Devices)))
 	case "history":
-		links, err := s.store.RecentLinks(userID)
+		links, err := s.store.RecentLinks(r.Context(), sess.UserID)
 		if err != nil {
-			writeError(w, f, "database error")
+			s.writeStoreError(w, f, "recent links failed", "RecentLinks", err)
 			return
 		}
 		writeAccountHistory(w, f, links)
 	case "devices":
-		codes, err := s.store.ListAuthCodesByUserID(userID)
+		codes, err := s.store.ListAuthCodesByUserID(r.Context(), sess.UserID)
 		if err != nil {
-			writeError(w, f, "database error")
+			s.writeStoreError(w, f, "list auth codes failed", "ListAuthCodesByUserID", err)
 			return
 		}
 		writeDevices(w, f, codes)
@@ -84,9 +94,9 @@ func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// Account-API addauth is authorized by the login token; no password.
-		code, err := s.addAuthCode(userID, req.Username, req.Device, req.Dev)
+		code, err := s.addAuthCode(r.Context(), sess.UserID, req.Username, req.Device, req.Dev)
 		if err != nil {
-			writeError(w, f, "database error")
+			s.writeStoreError(w, f, "add auth code failed", "InsertAuthCode", err)
 			return
 		}
 		writeDevice(w, f, req.Device, code)
@@ -102,7 +112,7 @@ func (s *Server) accountLogin(w http.ResponseWriter, r *http.Request, req *reque
 		writeTooManyRequests(w, f, retryAfter)
 		return
 	}
-	u, err := s.store.GetUserByUsername(req.Username)
+	u, err := s.store.GetUserByUsername(r.Context(), req.Username)
 	if errors.Is(err, store.ErrNotFound) {
 		if _, ok, retryAfter := s.reserveAuthAttempt(r, req.Username); !ok {
 			writeTooManyRequests(w, f, retryAfter)
@@ -112,7 +122,7 @@ func (s *Server) accountLogin(w http.ResponseWriter, r *http.Request, req *reque
 		return
 	}
 	if err != nil {
-		writeError(w, f, "database error")
+		s.writeStoreError(w, f, "get user failed", "GetUserByUsername", err)
 		return
 	}
 	matched, limited, retryAfter, canceled := s.verifyPasswordRateLimited(r, u, req.Username, req.Password)
@@ -130,11 +140,12 @@ func (s *Server) accountLogin(w http.ResponseWriter, r *http.Request, req *reque
 	}
 	token, err := auth.GenerateLoginToken()
 	if err != nil {
+		s.logger.Error("generate login token failed", "op", "GenerateLoginToken", "err", err)
 		writeError(w, f, "database error")
 		return
 	}
-	if err := s.store.InsertLoginCode(u.ID, token, nowUnix()); err != nil {
-		writeError(w, f, "database error")
+	if err := s.store.RecordLogin(r.Context(), u.ID, token, s.nowUnix(), remoteIP(r)); err != nil {
+		s.writeStoreError(w, f, "record login failed", "RecordLogin", err)
 		return
 	}
 	writeLogin(w, f, token)
@@ -250,8 +261,9 @@ func (s *Server) handleApps(w http.ResponseWriter, r *http.Request) {
 			platform = payload.Platform
 		}
 	}
-	apps, err := s.store.ListApps(platform)
+	apps, err := s.store.ListApps(r.Context(), platform)
 	if err != nil {
+		s.logger.Error("list apps failed", "op", "ListApps", "err", err)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte("[]"))
 		return

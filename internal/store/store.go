@@ -2,25 +2,30 @@
 // Port of synccit by James Wilson / drakeapps (https://github.com/drakeapps/synccit), GPL-3.0-or-later.
 
 // Package store is a hand-written database/sql layer over SQLite. It owns the
-// schema (applied idempotently at startup) and every query the API and CLI
-// need.
+// versioned schema (applied at startup), separate read/write connection pools,
+// and every query the API and CLI need.
 package store
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
 	_ "modernc.org/sqlite"
 )
 
-// Store wraps the SQLite database handle.
+// Store wraps separate SQLite write (single-connection) and read (multi-connection
+// read-only) pools.
 type Store struct {
-	DB *sql.DB
+	writeDB *sql.DB
+	readDB  *sql.DB
 }
 
 // User is a row of the `user` table. Nullable columns are coalesced to "".
@@ -49,6 +54,13 @@ type AuthCode struct {
 	LastUsed    int64
 	Created     int64
 	CreatedBy   string
+}
+
+// LoginSession is the resolved session metadata from the `logincodes` table.
+type LoginSession struct {
+	ID        int64
+	UserID    int64
+	LastLogin int64
 }
 
 // Link is a row of the `links` table.
@@ -80,199 +92,129 @@ type LinkUpdate struct {
 	MarkLink     bool
 }
 
-var schemaStatements = []string{
-	`CREATE TABLE IF NOT EXISTS user (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		username TEXT UNIQUE NOT NULL COLLATE NOCASE,
-		password_hash TEXT NOT NULL,
-		email TEXT,
-		lastlogin INTEGER DEFAULT 0,
-		lastactivity INTEGER DEFAULT 0,
-		lastip TEXT,
-		loginattempts INTEGER DEFAULT 0,
-		created INTEGER NOT NULL DEFAULT 0,
-		createdby TEXT,
-		resethash TEXT,
-		canreset INTEGER DEFAULT 0
-	)`,
-	`CREATE TABLE IF NOT EXISTS authcodes (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		userid INTEGER NOT NULL,
-		username TEXT NOT NULL,
-		authhash TEXT NOT NULL,
-		description TEXT NOT NULL,
-		lastused INTEGER DEFAULT 0,
-		created INTEGER DEFAULT 0,
-		createdby TEXT
-	)`,
-	`CREATE INDEX IF NOT EXISTS idx_authcodes_authhash ON authcodes(authhash)`,
-	`CREATE INDEX IF NOT EXISTS idx_authcodes_userid ON authcodes(userid)`,
-	`CREATE TABLE IF NOT EXISTS links (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		linkid TEXT NOT NULL,
-		userid INTEGER NOT NULL,
-		lastvisit INTEGER NOT NULL DEFAULT 0,
-		lastcommenttime INTEGER NOT NULL DEFAULT 0,
-		lastcommentcount INTEGER NOT NULL DEFAULT 0,
-		firstvisit INTEGER NOT NULL DEFAULT 0,
-		lastcall TEXT NOT NULL DEFAULT '',
-		developers TEXT NOT NULL DEFAULT '',
-		UNIQUE(linkid, userid)
-	)`,
-	`CREATE INDEX IF NOT EXISTS idx_links_userid ON links(userid)`,
-	`CREATE INDEX IF NOT EXISTS idx_links_userid_lastvisit ON links(userid, lastvisit)`,
-	`CREATE INDEX IF NOT EXISTS idx_links_userid_lastcommenttime ON links(userid, lastcommenttime)`,
-	`CREATE TABLE IF NOT EXISTS logincodes (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		userid INTEGER NOT NULL,
-		authhash TEXT NOT NULL,
-		lastlogin INTEGER NOT NULL DEFAULT 0,
-		created INTEGER NOT NULL DEFAULT 0
-	)`,
-	`CREATE INDEX IF NOT EXISTS idx_logincodes_authhash ON logincodes(authhash)`,
-	`CREATE TABLE IF NOT EXISTS faq (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		question TEXT NOT NULL,
-		answer TEXT NOT NULL
-	)`,
-	`CREATE TABLE IF NOT EXISTS apps (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		name TEXT UNIQUE NOT NULL,
-		description TEXT,
-		link TEXT NOT NULL,
-		platform TEXT NOT NULL
-	)`,
-	`CREATE INDEX IF NOT EXISTS idx_apps_platform ON apps(platform)`,
+func useSinglePoolPath(path string) bool {
+	return path == "" ||
+		path == ":memory:" ||
+		strings.HasPrefix(path, "file::memory:") ||
+		strings.Contains(path, "mode=memory")
 }
 
-func indexSQL(db *sql.DB, name string) (sqlDef string, exists bool, err error) {
-	err = db.QueryRow(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'index' AND name = ?`, name).Scan(&sqlDef)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", false, nil
+func appendURIParams(baseURI, params string) string {
+	if strings.Contains(baseURI, "?") {
+		return baseURI + "&" + params
 	}
-	if err != nil {
-		return "", false, err
-	}
-	return sqlDef, true, nil
+	return baseURI + "?" + params
 }
 
-// ensureCaseInsensitiveUserIndex creates a UNIQUE COLLATE NOCASE index on
-// user(username) so upgraded pre-existing databases enforce case-insensitive
-// uniqueness and can use the index for COLLATE NOCASE lookups. If colliding
-// case-variant usernames already exist, it fails with an actionable error
-// instead of silently allowing ambiguous lookups or deleting accounts.
-func ensureCaseInsensitiveUserIndex(db *sql.DB) error {
-	def, exists, err := indexSQL(db, "idx_user_username_nocase")
+func fileURIForPath(path string) (string, error) {
+	if strings.HasPrefix(path, "file:") {
+		return path, nil
+	}
+	absPath, err := filepath.Abs(path)
 	if err != nil {
-		return err
+		return "", err
 	}
-	upper := strings.ToUpper(def)
-	if exists && strings.Contains(upper, "UNIQUE") && strings.Contains(upper, "NOCASE") {
-		return nil
-	}
-	rows, err := db.Query(`SELECT LOWER(username) FROM user GROUP BY LOWER(username) HAVING COUNT(*) > 1 ORDER BY LOWER(username) LIMIT 5`)
-	if err != nil {
-		return err
-	}
-	var dupes []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			rows.Close()
-			return err
-		}
-		dupes = append(dupes, name)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if len(dupes) > 0 {
-		return fmt.Errorf("cannot enforce case-insensitive usernames due to existing case-variant duplicate users: [%s]", strings.Join(dupes, ", "))
-	}
-	if exists {
-		if _, err := db.Exec(`DROP INDEX IF EXISTS idx_user_username_nocase`); err != nil {
-			return err
-		}
-	}
-	_, err = db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_user_username_nocase ON user(username COLLATE NOCASE)`)
-	return err
+	escaped := filepath.ToSlash(absPath)
+	escaped = strings.ReplaceAll(escaped, "%", "%25")
+	escaped = strings.ReplaceAll(escaped, "?", "%3F")
+	escaped = strings.ReplaceAll(escaped, "#", "%23")
+	return "file:" + escaped, nil
 }
 
-// ensureAuthCodesUniqueIndex deduplicates pre-existing duplicate
-// (userid, authhash) rows keeping the earliest row, then creates the unique
-// index on authcodes(userid, authhash).
-func ensureAuthCodesUniqueIndex(db *sql.DB) error {
-	def, exists, err := indexSQL(db, "idx_authcodes_userid_authhash")
+func writeDSN(path string) (string, error) {
+	const writePragmas = "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
+	if path == "" || path == ":memory:" {
+		return path, nil
+	}
+	uri, err := fileURIForPath(path)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if exists && strings.Contains(strings.ToUpper(def), "UNIQUE") {
-		return nil
-	}
-	tx, err := db.Begin()
+	return appendURIParams(uri, writePragmas), nil
+}
+
+func readOnlyDSN(path string) (string, error) {
+	const readPragmas = "mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(1)&_pragma=foreign_keys(1)"
+	uri, err := fileURIForPath(path)
 	if err != nil {
-		return err
+		return "", err
 	}
-	defer tx.Rollback()
-	if exists {
-		if _, err := tx.Exec(`DROP INDEX IF EXISTS idx_authcodes_userid_authhash`); err != nil {
-			return err
-		}
-	}
-	if _, err := tx.Exec(`DELETE FROM authcodes WHERE id NOT IN (SELECT MIN(id) FROM authcodes GROUP BY userid, authhash)`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_authcodes_userid_authhash ON authcodes(userid, authhash)`); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return appendURIParams(uri, readPragmas), nil
 }
 
 // Open opens (creating if needed) the SQLite database at path, applies the
-// required pragmas, and creates the schema if it does not exist yet.
+// required pragmas, runs versioned migrations, and initializes separate read
+// and write connection pools.
 func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path)
+	wDSN, err := writeDSN(path)
+	if err != nil {
+		return nil, fmt.Errorf("write pool dsn: %w", err)
+	}
+	writeDB, err := sql.Open("sqlite", wDSN)
 	if err != nil {
 		return nil, err
 	}
-	// SQLite is a single-writer database; one connection avoids
-	// "database is locked" contention between requests.
-	db.SetMaxOpenConns(1)
+	// SQLite is a single-writer database; one write connection avoids
+	// "database is locked" contention between concurrent writers.
+	writeDB.SetMaxOpenConns(1)
+	writeDB.SetMaxIdleConns(1)
 	for _, pragma := range []string{
 		"PRAGMA journal_mode=WAL",
 		"PRAGMA synchronous=NORMAL",
 		"PRAGMA busy_timeout=5000",
 		"PRAGMA foreign_keys=ON",
 	} {
-		if _, err := db.Exec(pragma); err != nil {
-			db.Close()
+		if _, err := writeDB.Exec(pragma); err != nil {
+			writeDB.Close()
 			return nil, fmt.Errorf("%s: %w", pragma, err)
 		}
 	}
-	s := &Store{DB: db}
-	for _, stmt := range schemaStatements {
-		if _, err := db.Exec(stmt); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("schema: %w", err)
+	if err := runMigrations(writeDB); err != nil {
+		writeDB.Close()
+		return nil, fmt.Errorf("schema: %w", err)
+	}
+
+	var readDB *sql.DB
+	if useSinglePoolPath(path) {
+		readDB = writeDB
+	} else {
+		rDSN, err := readOnlyDSN(path)
+		if err != nil {
+			writeDB.Close()
+			return nil, fmt.Errorf("read pool dsn: %w", err)
+		}
+		readDB, err = sql.Open("sqlite", rDSN)
+		if err != nil {
+			writeDB.Close()
+			return nil, fmt.Errorf("open read pool: %w", err)
+		}
+		maxReaders := max(4, runtime.NumCPU())
+		readDB.SetMaxOpenConns(maxReaders)
+		readDB.SetMaxIdleConns(maxReaders)
+		if err := readDB.Ping(); err != nil {
+			readDB.Close()
+			writeDB.Close()
+			return nil, fmt.Errorf("ping read pool: %w", err)
 		}
 	}
-	if err := ensureCaseInsensitiveUserIndex(db); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("schema: %w", err)
-	}
-	if err := ensureAuthCodesUniqueIndex(db); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("schema: %w", err)
-	}
-	return s, nil
+
+	return &Store{
+		writeDB: writeDB,
+		readDB:  readDB,
+	}, nil
 }
 
-// Close closes the database.
-func (s *Store) Close() error { return s.DB.Close() }
+// Close closes the database connection pools.
+func (s *Store) Close() error {
+	var readErr, writeErr error
+	if s.readDB != nil && s.readDB != s.writeDB {
+		readErr = s.readDB.Close()
+	}
+	if s.writeDB != nil {
+		writeErr = s.writeDB.Close()
+	}
+	return errors.Join(readErr, writeErr)
+}
 
 // ErrNotFound is returned by lookups with no matching row.
 var ErrNotFound = errors.New("not found")
@@ -300,19 +242,19 @@ func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 }
 
 // GetUserByUsername returns the user with the given username, or ErrNotFound.
-func (s *Store) GetUserByUsername(username string) (*User, error) {
-	return scanUser(s.DB.QueryRow(`SELECT `+userColumns+` FROM user WHERE username = ? COLLATE NOCASE LIMIT 1`, username))
+func (s *Store) GetUserByUsername(ctx context.Context, username string) (*User, error) {
+	return scanUser(s.readDB.QueryRowContext(ctx, `SELECT `+userColumns+` FROM user WHERE username = ? COLLATE NOCASE LIMIT 1`, username))
 }
 
 // GetUserByID returns the user with the given id, or ErrNotFound.
-func (s *Store) GetUserByID(id int64) (*User, error) {
-	return scanUser(s.DB.QueryRow(`SELECT `+userColumns+` FROM user WHERE id = ? LIMIT 1`, id))
+func (s *Store) GetUserByID(ctx context.Context, id int64) (*User, error) {
+	return scanUser(s.readDB.QueryRowContext(ctx, `SELECT `+userColumns+` FROM user WHERE id = ? LIMIT 1`, id))
 }
 
 // CreateUser inserts a new user. It returns an error satisfying
 // IsUniqueViolation when the username already exists.
-func (s *Store) CreateUser(username, passwordHash, email string, created int64, createdBy, lastIP string) (int64, error) {
-	res, err := s.DB.Exec(
+func (s *Store) CreateUser(ctx context.Context, username, passwordHash, email string, created int64, createdBy, lastIP string) (int64, error) {
+	res, err := s.writeDB.ExecContext(ctx,
 		`INSERT INTO user (username, password_hash, email, created, createdby, lastip) VALUES (?, ?, ?, ?, ?, ?)`,
 		username, passwordHash, email, created, createdBy, lastIP)
 	if err != nil {
@@ -326,31 +268,31 @@ func IsUniqueViolation(err error) bool { return isUniqueViolation(err) }
 
 // UpdatePasswordHash replaces a user's stored password hash (used for the
 // transparent legacy->argon2id rehash during login without revoking sessions).
-func (s *Store) UpdatePasswordHash(userID int64, hash string) error {
-	_, err := s.DB.Exec(`UPDATE user SET password_hash = ? WHERE id = ?`, hash, userID)
+func (s *Store) UpdatePasswordHash(ctx context.Context, userID int64, hash string) error {
+	_, err := s.writeDB.ExecContext(ctx, `UPDATE user SET password_hash = ? WHERE id = ?`, hash, userID)
 	return err
 }
 
 // UpdatePasswordAndRevokeLogins replaces a user's stored password hash and
 // deletes all of their account-API login tokens in a single transaction.
-func (s *Store) UpdatePasswordAndRevokeLogins(userID int64, hash string) error {
-	tx, err := s.DB.Begin()
+func (s *Store) UpdatePasswordAndRevokeLogins(ctx context.Context, userID int64, hash string) error {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`UPDATE user SET password_hash = ? WHERE id = ?`, hash, userID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE user SET password_hash = ? WHERE id = ?`, hash, userID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM logincodes WHERE userid = ?`, userID); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM logincodes WHERE userid = ?`, userID); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
 // ListUsers returns all users ordered by id.
-func (s *Store) ListUsers() ([]*User, error) {
-	rows, err := s.DB.Query(`SELECT ` + userColumns + ` FROM user ORDER BY id`)
+func (s *Store) ListUsers(ctx context.Context) ([]*User, error) {
+	rows, err := s.readDB.QueryContext(ctx, `SELECT `+userColumns+` FROM user ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -366,41 +308,27 @@ func (s *Store) ListUsers() ([]*User, error) {
 	return out, rows.Err()
 }
 
-// DeleteUserCascade deletes a user and all of their authcodes, links, and
-// logincodes in one transaction.
-func (s *Store) DeleteUserCascade(userID int64) error {
-	tx, err := s.DB.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for _, q := range []string{
-		`DELETE FROM links WHERE userid = ?`,
-		`DELETE FROM authcodes WHERE userid = ?`,
-		`DELETE FROM logincodes WHERE userid = ?`,
-		`DELETE FROM user WHERE id = ?`,
-	} {
-		if _, err := tx.Exec(q, userID); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
+// DeleteUserCascade deletes a user and lets SQLite FOREIGN KEY ... ON DELETE
+// CASCADE remove all of their authcodes, links, and logincodes.
+func (s *Store) DeleteUserCascade(ctx context.Context, userID int64) error {
+	_, err := s.writeDB.ExecContext(ctx, `DELETE FROM user WHERE id = ?`, userID)
+	return err
 }
 
 // ---- authcodes ----
 
 // InsertAuthCode creates a device auth code for a user. It returns an error
 // satisfying IsUniqueViolation when (userid, authhash) already exists.
-func (s *Store) InsertAuthCode(userID int64, username, code, description string, created int64, createdBy string) error {
-	_, err := s.DB.Exec(
+func (s *Store) InsertAuthCode(ctx context.Context, userID int64, username, code, description string, created int64, createdBy string) error {
+	_, err := s.writeDB.ExecContext(ctx,
 		`INSERT INTO authcodes (userid, username, authhash, description, created, createdby) VALUES (?, ?, ?, ?, ?, ?)`,
 		userID, username, code, description, created, createdBy)
 	return err
 }
 
 // FindAuthCode looks up a device auth code by (username, authhash).
-func (s *Store) FindAuthCode(username, code string) (*AuthCode, error) {
-	row := s.DB.QueryRow(
+func (s *Store) FindAuthCode(ctx context.Context, username, code string) (*AuthCode, error) {
+	row := s.readDB.QueryRowContext(ctx,
 		`SELECT id, userid, username, authhash, description, lastused, created, COALESCE(createdby,'')
 		 FROM authcodes WHERE username = ? COLLATE NOCASE AND authhash = ? LIMIT 1`, username, code)
 	ac := &AuthCode{}
@@ -429,8 +357,8 @@ func scanAuthCodes(rows *sql.Rows) ([]*AuthCode, error) {
 
 // ListAuthCodesByUserID returns a user's auth codes, newest first (the
 // account API `devices` ordering).
-func (s *Store) ListAuthCodesByUserID(userID int64) ([]*AuthCode, error) {
-	rows, err := s.DB.Query(
+func (s *Store) ListAuthCodesByUserID(ctx context.Context, userID int64) ([]*AuthCode, error) {
+	rows, err := s.readDB.QueryContext(ctx,
 		`SELECT id, userid, username, authhash, description, lastused, created, COALESCE(createdby,'')
 		 FROM authcodes WHERE userid = ? ORDER BY created DESC, id DESC`, userID)
 	if err != nil {
@@ -440,8 +368,8 @@ func (s *Store) ListAuthCodesByUserID(userID int64) ([]*AuthCode, error) {
 }
 
 // ListAuthCodesByUsername returns a user's auth codes, oldest first (CLI).
-func (s *Store) ListAuthCodesByUsername(username string) ([]*AuthCode, error) {
-	rows, err := s.DB.Query(
+func (s *Store) ListAuthCodesByUsername(ctx context.Context, username string) ([]*AuthCode, error) {
+	rows, err := s.readDB.QueryContext(ctx,
 		`SELECT id, userid, username, authhash, description, lastused, created, COALESCE(createdby,'')
 		 FROM authcodes WHERE username = ? COLLATE NOCASE ORDER BY id`, username)
 	if err != nil {
@@ -451,14 +379,48 @@ func (s *Store) ListAuthCodesByUsername(username string) ([]*AuthCode, error) {
 }
 
 // DeleteAuthCode removes one auth code; returns rows affected.
-func (s *Store) DeleteAuthCode(userID int64, username, code string) (int64, error) {
-	res, err := s.DB.Exec(
+func (s *Store) DeleteAuthCode(ctx context.Context, userID int64, username, code string) (int64, error) {
+	res, err := s.writeDB.ExecContext(ctx,
 		`DELETE FROM authcodes WHERE userid = ? AND username = ? COLLATE NOCASE AND authhash = ?`,
 		userID, username, code)
 	if err != nil {
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// DeleteAuthCodes removes multiple auth codes in a single transaction; returns
+// total rows affected.
+func (s *Store) DeleteAuthCodes(ctx context.Context, userID int64, username string, codes []string) (int64, error) {
+	if len(codes) == 0 {
+		return 0, nil
+	}
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, `DELETE FROM authcodes WHERE userid = ? AND username = ? COLLATE NOCASE AND authhash = ?`)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+	var total int64
+	for _, code := range codes {
+		res, err := stmt.ExecContext(ctx, userID, username, code)
+		if err != nil {
+			return 0, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return total, nil
 }
 
 // ---- logincodes ----
@@ -469,53 +431,125 @@ func hashLoginToken(token string) string {
 }
 
 // InsertLoginCode stores an account-API login token for a user, hashed at rest.
-func (s *Store) InsertLoginCode(userID int64, token string, now int64) error {
-	_, err := s.DB.Exec(
+func (s *Store) InsertLoginCode(ctx context.Context, userID int64, token string, now int64) error {
+	_, err := s.writeDB.ExecContext(ctx,
 		`INSERT INTO logincodes (userid, authhash, lastlogin, created) VALUES (?, ?, ?, ?)`,
 		userID, hashLoginToken(token), now, now)
 	return err
 }
 
-// FindLoginUser resolves an account-API login token to a user id, joining
-// logincodes and user exactly like the original checkAuth(). Matches both
+// RecordLogin stores a hashed account-API login token and updates the user's
+// lastlogin, lastactivity, and lastip fields in a single transaction.
+func (s *Store) RecordLogin(ctx context.Context, userID int64, token string, now int64, lastIP string) error {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO logincodes (userid, authhash, lastlogin, created) VALUES (?, ?, ?, ?)`,
+		userID, hashLoginToken(token), now, now); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE user SET lastlogin = ?, lastactivity = ?, lastip = ? WHERE id = ?`,
+		now, now, lastIP, userID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// FindLoginSession resolves an account-API login token to its session row,
+// joining logincodes and user like the original checkAuth(). Matches both
 // sha256-hashed tokens and pre-existing legacy plaintext rows (never matching
 // a stored sha256:... hash directly as a bearer token), transparently upgrading
 // matched legacy plaintext rows to hashed-at-rest.
-func (s *Store) FindLoginUser(username, token string) (int64, error) {
+func (s *Store) FindLoginSession(ctx context.Context, username, token string) (*LoginSession, error) {
 	if token == "" {
-		return 0, ErrNotFound
+		return nil, ErrNotFound
 	}
 	hashed := hashLoginToken(token)
-	var userID int64
+	sess := &LoginSession{}
 	var storedHash string
-	err := s.DB.QueryRow(
-		`SELECT user.id, logincodes.authhash
+	err := s.readDB.QueryRowContext(ctx,
+		`SELECT logincodes.id, user.id, logincodes.lastlogin, logincodes.authhash
 		 FROM logincodes JOIN user ON user.id = logincodes.userid
 		 WHERE user.username = ? COLLATE NOCASE
 		   AND (logincodes.authhash = ? OR (logincodes.authhash = ? AND substr(logincodes.authhash, 1, 7) <> 'sha256:'))
 		 ORDER BY CASE WHEN substr(logincodes.authhash, 1, 7) <> 'sha256:' THEN 0 ELSE 1 END
 		 LIMIT 1`,
-		username, hashed, token).Scan(&userID, &storedHash)
+		username, hashed, token).Scan(&sess.ID, &sess.UserID, &sess.LastLogin, &storedHash)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, ErrNotFound
+		return nil, ErrNotFound
 	}
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	if !strings.HasPrefix(storedHash, "sha256:") {
 		// Best-effort transparent upgrade of all matching legacy plaintext rows
 		// for this user so duplicate plaintext entries don't remain unhashed.
-		_, _ = s.DB.Exec(
+		_, _ = s.writeDB.ExecContext(ctx,
 			`UPDATE logincodes SET authhash = ?
 			 WHERE userid = ? AND authhash = ? AND substr(authhash, 1, 7) <> 'sha256:'`,
-			hashed, userID, token)
+			hashed, sess.UserID, token)
 	}
-	return userID, nil
+	return sess, nil
+}
+
+// FindLoginUser resolves an account-API login token to a user id.
+func (s *Store) FindLoginUser(ctx context.Context, username, token string) (int64, error) {
+	sess, err := s.FindLoginSession(ctx, username, token)
+	if err != nil {
+		return 0, err
+	}
+	return sess.UserID, nil
 }
 
 // DeleteLoginCodesByUserID revokes all account-API login tokens for a user.
-func (s *Store) DeleteLoginCodesByUserID(userID int64) error {
-	_, err := s.DB.Exec(`DELETE FROM logincodes WHERE userid = ?`, userID)
+func (s *Store) DeleteLoginCodesByUserID(ctx context.Context, userID int64) error {
+	_, err := s.writeDB.ExecContext(ctx, `DELETE FROM logincodes WHERE userid = ?`, userID)
+	return err
+}
+
+// ---- activity tracking ----
+
+// TouchAuthCodeUsage updates an auth code's lastused timestamp and its user's
+// lastactivity and lastip in a single transaction.
+func (s *Store) TouchAuthCodeUsage(ctx context.Context, authCodeID, userID, now int64, lastIP string) error {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `UPDATE authcodes SET lastused = ? WHERE id = ?`, now, authCodeID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE user SET lastactivity = ?, lastip = ? WHERE id = ?`, now, lastIP, userID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// TouchLoginUsage updates a login session's lastlogin timestamp and its user's
+// lastactivity and lastip in a single transaction.
+func (s *Store) TouchLoginUsage(ctx context.Context, loginID, userID, now int64, lastIP string) error {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `UPDATE logincodes SET lastlogin = ? WHERE id = ?`, now, loginID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE user SET lastactivity = ?, lastip = ? WHERE id = ?`, now, lastIP, userID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// TouchUserActivity updates a user's lastactivity and lastip fields.
+func (s *Store) TouchUserActivity(ctx context.Context, userID, now int64, lastIP string) error {
+	_, err := s.writeDB.ExecContext(ctx, `UPDATE user SET lastactivity = ?, lastip = ? WHERE id = ?`, now, lastIP, userID)
 	return err
 }
 
@@ -533,16 +567,16 @@ func (s *Store) DeleteLoginCodesByUserID(userID int64) error {
 //
 // Updates for link ids shorter than 6 characters are skipped (the caller
 // still counts them in its response, like the original).
-func (s *Store) UpsertLinks(userID int64, dev, device string, updates []LinkUpdate, now int64) error {
+func (s *Store) UpsertLinks(ctx context.Context, userID int64, dev, device string, updates []LinkUpdate, now int64) error {
 	if len(updates) == 0 {
 		return nil
 	}
-	tx, err := s.DB.Begin()
+	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	stmt, err := tx.Prepare(`
+	stmt, err := tx.PrepareContext(ctx, `
 		INSERT INTO links (linkid, userid, lastvisit, lastcommenttime, lastcommentcount, firstvisit, lastcall, developers)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(linkid, userid) DO UPDATE SET
@@ -586,7 +620,7 @@ func (s *Store) UpsertLinks(userID int64, dev, device string, updates []LinkUpda
 		if u.MarkLink {
 			mark = 1
 		}
-		_, err := stmt.Exec(u.LinkID, userID, lastVisit, commentTime, commentCount, lastVisit, device, dev,
+		_, err := stmt.ExecContext(ctx, u.LinkID, userID, lastVisit, commentTime, commentCount, lastVisit, device, dev,
 			hasComment, hasComment, mark, mark)
 		if err != nil {
 			return err
@@ -614,7 +648,7 @@ const readLinksChunkSize = 500
 
 // ReadLinks returns the given user's rows for the requested link ids,
 // ordered by row id.
-func (s *Store) ReadLinks(userID int64, ids []string) ([]*Link, error) {
+func (s *Store) ReadLinks(ctx context.Context, userID int64, ids []string) ([]*Link, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -642,7 +676,7 @@ func (s *Store) ReadLinks(userID int64, ids []string) ([]*Link, error) {
 		for _, id := range chunk {
 			args = append(args, id)
 		}
-		rows, err := s.DB.Query(
+		rows, err := s.readDB.QueryContext(ctx,
 			`SELECT `+linkColumns+` FROM links WHERE userid = ? AND linkid IN (`+placeholders+`) ORDER BY id`, args...)
 		if err != nil {
 			return nil, err
@@ -663,19 +697,19 @@ func (s *Store) ReadLinks(userID int64, ids []string) ([]*Link, error) {
 
 // HistoryLinks returns a user's links changed at/after time (when time > 0),
 // paged by offset with a page size of 100, like the original historyLinks().
-func (s *Store) HistoryLinks(userID, since, offset int64) ([]*Link, error) {
+func (s *Store) HistoryLinks(ctx context.Context, userID, since, offset int64) ([]*Link, error) {
 	if offset < 0 {
 		offset = 0
 	}
 	var rows *sql.Rows
 	var err error
 	if since > 0 {
-		rows, err = s.DB.Query(
+		rows, err = s.readDB.QueryContext(ctx,
 			`SELECT `+linkColumns+` FROM links
 			 WHERE (lastvisit >= ? OR lastcommenttime >= ?) AND userid = ?
 			 ORDER BY id LIMIT 100 OFFSET ?`, since, since, userID, offset)
 	} else {
-		rows, err = s.DB.Query(
+		rows, err = s.readDB.QueryContext(ctx,
 			`SELECT `+linkColumns+` FROM links WHERE userid = ? ORDER BY id LIMIT 100 OFFSET ?`,
 			userID, offset)
 	}
@@ -687,8 +721,8 @@ func (s *Store) HistoryLinks(userID, since, offset int64) ([]*Link, error) {
 
 // RecentLinks returns a user's 20 most recently visited links (account API
 // history): ORDER BY lastvisit DESC LIMIT 20.
-func (s *Store) RecentLinks(userID int64) ([]*Link, error) {
-	rows, err := s.DB.Query(
+func (s *Store) RecentLinks(ctx context.Context, userID int64) ([]*Link, error) {
+	rows, err := s.readDB.QueryContext(ctx,
 		`SELECT `+linkColumns+` FROM links WHERE userid = ? ORDER BY lastvisit DESC LIMIT 20`, userID)
 	if err != nil {
 		return nil, err
@@ -700,13 +734,13 @@ func (s *Store) RecentLinks(userID int64) ([]*Link, error) {
 
 // ListApps returns apps, optionally filtered by platform. An empty platform
 // or "all" returns everything, like the original apps.php.
-func (s *Store) ListApps(platform string) ([]*App, error) {
+func (s *Store) ListApps(ctx context.Context, platform string) ([]*App, error) {
 	var rows *sql.Rows
 	var err error
 	if platform == "" || platform == "all" {
-		rows, err = s.DB.Query(`SELECT name, COALESCE(description,''), link, platform FROM apps ORDER BY id`)
+		rows, err = s.readDB.QueryContext(ctx, `SELECT name, COALESCE(description,''), link, platform FROM apps ORDER BY id`)
 	} else {
-		rows, err = s.DB.Query(`SELECT name, COALESCE(description,''), link, platform FROM apps WHERE platform = ? ORDER BY id`, platform)
+		rows, err = s.readDB.QueryContext(ctx, `SELECT name, COALESCE(description,''), link, platform FROM apps WHERE platform = ? ORDER BY id`, platform)
 	}
 	if err != nil {
 		return nil, err
@@ -724,8 +758,8 @@ func (s *Store) ListApps(platform string) ([]*App, error) {
 }
 
 // InsertApp adds an app row (used by tests and manual seeding).
-func (s *Store) InsertApp(name, description, link, platform string) error {
-	_, err := s.DB.Exec(
+func (s *Store) InsertApp(ctx context.Context, name, description, link, platform string) error {
+	_, err := s.writeDB.ExecContext(ctx,
 		`INSERT INTO apps (name, description, link, platform) VALUES (?, ?, ?, ?)`,
 		name, description, link, platform)
 	return err

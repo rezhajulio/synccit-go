@@ -76,7 +76,7 @@ func TestCLIUserAndDeviceFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	u, err := st.GetUserByUsername("alice")
+	u, err := st.GetUserByUsername(context.Background(), "alice")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +225,7 @@ func TestCLIPasswordStdinAndConflicts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	u, err := st.GetUserByUsername("bob")
+	u, err := st.GetUserByUsername(context.Background(), "bob")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +259,7 @@ func TestCLIPasswdRevokesLoginCodes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	u, err := st.GetUserByUsername("alice")
+	u, err := st.GetUserByUsername(context.Background(), "alice")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,13 +267,13 @@ func TestCLIPasswdRevokesLoginCodes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.InsertLoginCode(u.ID, token, time.Now().Unix()); err != nil {
+	if err := st.InsertLoginCode(context.Background(), u.ID, token, time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.FindLoginUser("alice", token); err != nil {
+	if _, err := st.FindLoginUser(context.Background(), "alice", token); err != nil {
 		t.Fatalf("expected login token to be valid before passwd: %v", err)
 	}
-	if _, err := st.FindAuthCode("alice", deviceCode); err != nil {
+	if _, err := st.FindAuthCode(context.Background(), "alice", deviceCode); err != nil {
 		t.Fatalf("expected device auth code to be valid before passwd: %v", err)
 	}
 	st.Close()
@@ -288,10 +288,10 @@ func TestCLIPasswdRevokesLoginCodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if _, err := st.FindLoginUser("alice", token); !errors.Is(err, store.ErrNotFound) {
+	if _, err := st.FindLoginUser(context.Background(), "alice", token); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("FindLoginUser after passwd: got err=%v, want store.ErrNotFound", err)
 	}
-	ac, err := st.FindAuthCode("alice", deviceCode)
+	ac, err := st.FindAuthCode(context.Background(), "alice", deviceCode)
 	if err != nil {
 		t.Fatalf("FindAuthCode after passwd: got err=%v, want preserved device code", err)
 	}
@@ -442,7 +442,7 @@ func TestCLIRunServeWithContext(t *testing.T) {
 			t.Fatalf("reopen db after shutdown: %v", err)
 		}
 		defer st.Close()
-		if _, err := st.ListUsers(); err != nil {
+		if _, err := st.ListUsers(context.Background()); err != nil {
 			t.Fatalf("query reopened db after shutdown: %v", err)
 		}
 	})
