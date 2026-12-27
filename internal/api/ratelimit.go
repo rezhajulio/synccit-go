@@ -83,22 +83,7 @@ func (rl *rateLimiter) pruneLocked(now time.Time) {
 	}
 }
 
-// reserve atomically checks all rate limits and increments every checked
-// bucket while holding the limiter lock, preventing concurrent bursts from
-// bypassing the window cap. Callers should invoke the returned refund func
-// when the attempt turns out not to be a failure (e.g. valid password, DB
-// error, or canceled context).
-//
-// When the bucket table is at capacity after pruning, existing active buckets
-// remain intact and any check requiring a new bucket fails closed rather than
-// clearing the table.
-func (rl *rateLimiter) reserve(checks ...rateCheck) (refund func(), ok bool, retryAfter time.Duration) {
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
-
-	now := rl.now()
-	rl.pruneLocked(now)
-
+func (rl *rateLimiter) checkLocked(now time.Time, checks []rateCheck) (isLimited bool, retryAfter time.Duration) {
 	capRetry := rl.window
 	if !rl.nextExpiry.IsZero() {
 		if rem := rl.nextExpiry.Sub(now); rem > 0 {
@@ -106,7 +91,6 @@ func (rl *rateLimiter) reserve(checks ...rateCheck) (refund func(), ok bool, ret
 		}
 	}
 
-	isLimited := false
 	newBuckets := 0
 	for _, c := range checks {
 		if c.key == "" {
@@ -132,8 +116,38 @@ func (rl *rateLimiter) reserve(checks ...rateCheck) (refund func(), ok bool, ret
 			retryAfter = capRetry
 		}
 	}
-	if isLimited {
-		return func() {}, false, retryAfter
+	return isLimited, retryAfter
+}
+
+// peekLimited performs a read-only rate-limit check so already-throttled
+// callers are rejected immediately before waiting on pwSem or querying SQLite.
+func (rl *rateLimiter) peekLimited(checks ...rateCheck) (bool, time.Duration) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+
+	now := rl.now()
+	rl.pruneLocked(now)
+	return rl.checkLocked(now, checks)
+}
+
+// reserve atomically checks all rate limits and increments every checked
+// bucket while holding the limiter lock, preventing concurrent bursts from
+// bypassing the window cap. Callers should invoke the returned refund func
+// when the attempt turns out not to be a failure (e.g. valid password, DB
+// error, or canceled context).
+//
+// When the bucket table is at capacity after pruning, existing active buckets
+// remain intact and any check requiring a new bucket fails closed rather than
+// clearing the table.
+func (rl *rateLimiter) reserve(checks ...rateCheck) (refund func(), ok bool, retryAfter time.Duration) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+
+	now := rl.now()
+	rl.pruneLocked(now)
+
+	if isLimited, retry := rl.checkLocked(now, checks); isLimited {
+		return func() {}, false, retry
 	}
 
 	reserved := make([]reservedSlot, 0, len(checks))
@@ -151,9 +165,6 @@ func (rl *rateLimiter) reserve(checks ...rateCheck) (refund func(), ok bool, ret
 		resetAt := now.Add(rl.window)
 		rl.buckets[c.key] = rateBucket{count: 1, resetAt: resetAt}
 		reserved = append(reserved, reservedSlot{key: c.key, resetAt: resetAt})
-		if len(rl.buckets) >= maxRateLimiterBuckets && (rl.nextExpiry.IsZero() || resetAt.Before(rl.nextExpiry)) {
-			rl.nextExpiry = resetAt
-		}
 	}
 
 	var refunded bool

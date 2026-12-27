@@ -1106,6 +1106,52 @@ func TestRateLimiterConcurrentBurstBlocked(t *testing.T) {
 	}
 }
 
+func TestRateLimiterConcurrentValidBurstSucceeds(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	createFastUser(t, st, "james", "password123")
+	srv := NewServer(st, false)
+	h := srv.Handler()
+
+	// Fire 40 simultaneous VALID logins from one IP (> defaultAuthIPUserLimit=30).
+	// Because rate-limit reservation happens after acquiring pwSem, in-flight
+	// valid logins never exceed cap(pwSem) and all 40 must succeed with HTTP 200.
+	const burst = 40
+	var okCount, limitedCount atomic.Int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range burst {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			rec := postJSONFromIP(t, h, "/account.php", "198.51.100.8:1234",
+				`{"username":"james","password":"password123","mode":"login"}`)
+			switch rec.Code {
+			case http.StatusOK:
+				if got := decodeResp(t, rec); got.Success != "login hash added" {
+					t.Errorf("unexpected login body: %+v", got)
+				}
+				okCount.Add(1)
+			case http.StatusTooManyRequests:
+				limitedCount.Add(1)
+			default:
+				t.Errorf("unexpected status %d: %s", rec.Code, rec.Body.String())
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if got := okCount.Load(); got != burst {
+		t.Fatalf("concurrent valid logins succeeded = %d, want %d (429s = %d)", got, burst, limitedCount.Load())
+	}
+}
+
 func TestRateLimiterBoundedKeySize(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
@@ -1225,6 +1271,25 @@ func TestRateLimiterCapacityFailClosed(t *testing.T) {
 	}
 	if len(rl.buckets) != 0 {
 		t.Fatalf("expected all expired buckets pruned, got %d remaining", len(rl.buckets))
+	}
+
+	// Regression for stale-late nextExpiry: cap-1 buckets expiring in 5s, plus one
+	// reserve refilling to capacity (resetAt = +60s). Next check must compute the
+	// true minimum nextExpiry (5s, not 60s), and 6s later must prune and admit.
+	for i := range maxRateLimiterBuckets - 1 {
+		rl.buckets[fmt.Sprintf("soon:%d", i)] = rateBucket{count: 1, resetAt: now.Add(5 * time.Second)}
+	}
+	if _, ok, _ := rl.reserve(rateCheck{key: "cap:last", limit: defaultAuthIPLimit}); !ok {
+		t.Fatal("refill-to-capacity reserve should succeed")
+	}
+	if _, ok, retry := rl.reserve(rateCheck{key: "cap:extra", limit: defaultAuthIPLimit}); ok || retry != 5*time.Second {
+		t.Fatalf("refill-to-capacity overflow = (%v, %v), want (false, 5s)", ok, retry)
+	}
+	now = now.Add(6 * time.Second)
+	if refund, ok, _ := rl.reserve(rateCheck{key: "cap:extra", limit: defaultAuthIPLimit}); !ok {
+		t.Fatal("expected admission 6s later after 65535 5s buckets expired")
+	} else {
+		refund()
 	}
 }
 

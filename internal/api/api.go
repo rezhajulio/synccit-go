@@ -525,17 +525,28 @@ func hashRateLimitUser(username string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
+func (s *Server) authChecks(r *http.Request, username string) [2]rateCheck {
+	ip := remoteIP(r)
+	return [2]rateCheck{
+		{key: "ipuser:" + ip + "\x00" + hashRateLimitUser(username), limit: defaultAuthIPUserLimit},
+		{key: "ip:" + ip, limit: defaultAuthIPLimit},
+	}
+}
+
+func (s *Server) authRateLimited(r *http.Request, username string) (bool, time.Duration) {
+	if s.authLimiter == nil {
+		return false, 0
+	}
+	checks := s.authChecks(r, username)
+	return s.authLimiter.peekLimited(checks[:]...)
+}
+
 func (s *Server) reserveAuthAttempt(r *http.Request, username string) (refund func(), ok bool, retryAfter time.Duration) {
 	if s.authLimiter == nil {
 		return func() {}, true, 0
 	}
-	ip := remoteIP(r)
-	ipUserKey := "ipuser:" + ip + "\x00" + hashRateLimitUser(username)
-	ipKey := "ip:" + ip
-	return s.authLimiter.reserve(
-		rateCheck{key: ipUserKey, limit: defaultAuthIPUserLimit},
-		rateCheck{key: ipKey, limit: defaultAuthIPLimit},
-	)
+	checks := s.authChecks(r, username)
+	return s.authLimiter.reserve(checks[:]...)
 }
 
 func writeTooManyRequests(w http.ResponseWriter, f format, retryAfter time.Duration) {
@@ -544,21 +555,32 @@ func writeTooManyRequests(w http.ResponseWriter, f format, retryAfter time.Durat
 	writeErrorStatus(w, http.StatusTooManyRequests, f, "too many requests")
 }
 
-// verifyPassword checks a password against a user row and, on a successful
-// match against a legacy PBKDF2 hash, transparently rehashes to argon2id.
-func (s *Server) verifyPassword(ctx context.Context, u *store.User, password string) (ok bool, canceled bool) {
-	if !s.acquirePWSem(ctx) {
-		return false, true
+// verifyPasswordRateLimited acquires pwSem before atomically reserving a
+// rate-limit slot, so bursts of valid concurrent logins (capped at pwSem
+// concurrency) never trigger spurious 429s, while wrong-password bursts are
+// still strictly capped at the rate limit. On a successful legacy PBKDF2 match,
+// the row is transparently rehashed to argon2id.
+func (s *Server) verifyPasswordRateLimited(r *http.Request, u *store.User, username, password string) (matched, limited bool, retryAfter time.Duration, canceled bool) {
+	if !s.acquirePWSem(r.Context()) {
+		return false, false, 0, true
 	}
 	defer s.releasePWSem()
 
-	matched, legacy := auth.VerifyPassword(password, u.PasswordHash)
-	if matched && legacy {
-		if h, err := auth.HashPassword(password); err == nil {
-			_ = s.store.UpdatePasswordHash(u.ID, h)
-		}
+	refund, ok, retry := s.reserveAuthAttempt(r, username)
+	if !ok {
+		return false, true, retry, false
 	}
-	return matched, false
+	okMatch, legacy := auth.VerifyPassword(password, u.PasswordHash)
+	if okMatch {
+		refund()
+		if legacy {
+			if h, err := auth.HashPassword(password); err == nil {
+				_ = s.store.UpdatePasswordHash(u.ID, h)
+			}
+		}
+		return true, false, 0, false
+	}
+	return false, false, 0, false
 }
 
 func (s *Server) hashPassword(ctx context.Context, password string) (string, error) {

@@ -25,27 +25,33 @@ func (s *Server) checkAuth(w http.ResponseWriter, r *http.Request, username, aut
 	if ac, err := s.store.FindAuthCode(username, authStr); err == nil {
 		return authIdentity{userID: ac.UserID, device: ac.Description}, true
 	}
-	refund, ok, retryAfter := s.reserveAuthAttempt(r, username)
-	if !ok {
+	if limited, retryAfter := s.authRateLimited(r, username); limited {
 		writeTooManyRequests(w, f, retryAfter)
 		return authIdentity{}, false
 	}
 	u, err := s.store.GetUserByUsername(username)
-	if err != nil {
-		if !errors.Is(err, store.ErrNotFound) {
-			refund()
+	if errors.Is(err, store.ErrNotFound) {
+		if _, ok, retryAfter := s.reserveAuthAttempt(r, username); !ok {
+			writeTooManyRequests(w, f, retryAfter)
+			return authIdentity{}, false
 		}
 		writeError(w, f, "not authorized")
 		return authIdentity{}, false
 	}
-	matched, canceled := s.verifyPassword(r.Context(), u, authStr)
+	if err != nil {
+		writeError(w, f, "not authorized")
+		return authIdentity{}, false
+	}
+	matched, limited, retryAfter, canceled := s.verifyPasswordRateLimited(r, u, username, authStr)
 	if canceled {
-		refund()
 		writeErrorStatus(w, http.StatusServiceUnavailable, f, "request canceled")
 		return authIdentity{}, false
 	}
+	if limited {
+		writeTooManyRequests(w, f, retryAfter)
+		return authIdentity{}, false
+	}
 	if matched {
-		refund()
 		return authIdentity{userID: u.ID, device: "none"}, true
 	}
 	writeError(w, f, "not authorized")
@@ -59,32 +65,36 @@ func (s *Server) syncAddAuth(w http.ResponseWriter, r *http.Request, req *reques
 		writeError(w, f, "device name too long")
 		return
 	}
-	refund, ok, retryAfter := s.reserveAuthAttempt(r, req.Username)
-	if !ok {
+	if limited, retryAfter := s.authRateLimited(r, req.Username); limited {
 		writeTooManyRequests(w, f, retryAfter)
 		return
 	}
 	u, err := s.store.GetUserByUsername(req.Username)
 	if errors.Is(err, store.ErrNotFound) {
+		if _, ok, retryAfter := s.reserveAuthAttempt(r, req.Username); !ok {
+			writeTooManyRequests(w, f, retryAfter)
+			return
+		}
 		writeError(w, f, "user not found")
 		return
 	}
 	if err != nil {
-		refund()
 		writeError(w, f, "database error")
 		return
 	}
-	matched, canceled := s.verifyPassword(r.Context(), u, req.Password)
+	matched, limited, retryAfter, canceled := s.verifyPasswordRateLimited(r, u, req.Username, req.Password)
 	if canceled {
-		refund()
 		writeErrorStatus(w, http.StatusServiceUnavailable, f, "request canceled")
+		return
+	}
+	if limited {
+		writeTooManyRequests(w, f, retryAfter)
 		return
 	}
 	if !matched {
 		writeError(w, f, "username or password incorrect")
 		return
 	}
-	refund()
 	code, err := s.addAuthCode(u.ID, u.Username, req.Device, req.Dev)
 	if err != nil {
 		writeError(w, f, "database error")
