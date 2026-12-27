@@ -16,6 +16,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -993,7 +995,9 @@ func TestAuthRateLimitingAndPWSem(t *testing.T) {
 	srvReg := NewServer(st, true)
 	hReg := srvReg.Handler()
 	for range defaultRegIPLimit - 1 {
-		srvReg.authLimiter.record("reg:8.8.8.8")
+		if _, ok, _ := srvReg.authLimiter.reserve(rateCheck{key: "reg:8.8.8.8", limit: defaultRegIPLimit}); !ok {
+			t.Fatal("seed reg reserve failed")
+		}
 	}
 	// 30th registration attempt is allowed (even if username already exists).
 	rec = postJSONFromIP(t, hReg, "/api.php", "8.8.8.8:4000",
@@ -1014,20 +1018,27 @@ func TestAuthRateLimitingAndPWSem(t *testing.T) {
 	rl := newRateLimiter(time.Minute)
 	rl.nowFunc = func() time.Time { return now }
 	rl.lastPrune = now
-	rl.record("k1")
-	rl.record("k1")
-	if lim, retry := rl.limited(rateCheck{key: "k1", limit: 2}); !lim || retry != time.Minute {
-		t.Fatalf("rateLimiter limited(k1) = (%v, %v), want (true, 1m)", lim, retry)
+	if _, ok, _ := rl.reserve(rateCheck{key: "k1", limit: 2}); !ok {
+		t.Fatal("first reserve(k1) failed")
+	}
+	if _, ok, _ := rl.reserve(rateCheck{key: "k1", limit: 2}); !ok {
+		t.Fatal("second reserve(k1) failed")
+	}
+	if _, ok, retry := rl.reserve(rateCheck{key: "k1", limit: 2}); ok || retry != time.Minute {
+		t.Fatalf("third reserve(k1) = (%v, %v), want (false, 1m)", ok, retry)
 	}
 	now = now.Add(time.Minute + time.Second)
-	if lim, _ := rl.limited(rateCheck{key: "k2", limit: 2}); lim {
+	if refund, ok, _ := rl.reserve(rateCheck{key: "k2", limit: 2}); !ok {
 		t.Fatal("rateLimiter did not allow after window elapsed")
+	} else {
+		refund()
 	}
 	if _, stillPresent := rl.buckets["k1"]; stillPresent {
 		t.Fatal("rateLimiter did not prune expired bucket k1")
 	}
 
-	// Password semaphore respects canceled context instead of hanging.
+	// Password semaphore respects canceled context instead of hanging, and
+	// refunds the rate-limit reservation on cancellation.
 	srv3 := NewServer(st, false)
 	for range cap(srv3.pwSem) {
 		srv3.pwSem <- struct{}{}
@@ -1042,8 +1053,84 @@ func TestAuthRateLimitingAndPWSem(t *testing.T) {
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("canceled pwSem status = %d, want 503", rec.Code)
 	}
+	if len(srv3.authLimiter.buckets) != 0 {
+		t.Fatalf("canceled login should refund rate-limit buckets, got %d", len(srv3.authLimiter.buckets))
+	}
 	for range cap(srv3.pwSem) {
 		<-srv3.pwSem
+	}
+}
+
+func TestRateLimiterConcurrentBurstBlocked(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	createFastUser(t, st, "james", "password123")
+	srv := NewServer(st, false)
+	h := srv.Handler()
+
+	// Fire 60 simultaneous wrong-password logins from one IP; atomic
+	// check-and-reserve must admit exactly 30 and reject 30 with HTTP 429.
+	const burst = 60
+	var okCount, limitedCount atomic.Int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range burst {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			rec := postJSONFromIP(t, h, "/account.php", "198.51.100.7:1234",
+				`{"username":"james","password":"wrong","mode":"login"}`)
+			switch rec.Code {
+			case http.StatusOK:
+				okCount.Add(1)
+			case http.StatusTooManyRequests:
+				limitedCount.Add(1)
+			default:
+				t.Errorf("unexpected status %d: %s", rec.Code, rec.Body.String())
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if got := okCount.Load(); got != defaultAuthIPUserLimit {
+		t.Fatalf("concurrent burst admitted %d attempts, want exactly %d", got, defaultAuthIPUserLimit)
+	}
+	if got := limitedCount.Load(); got != burst-defaultAuthIPUserLimit {
+		t.Fatalf("concurrent burst rejected %d attempts with 429, want %d", got, burst-defaultAuthIPUserLimit)
+	}
+}
+
+func TestRateLimiterBoundedKeySize(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	srv := NewServer(st, false)
+	h := srv.Handler()
+
+	hugeUser := strings.Repeat("a", 512*1024)
+	rec := postJSONFromIP(t, h, "/account.php", "198.51.100.9:1234",
+		`{"username":"`+hugeUser+`","password":"wrong","mode":"login"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("huge username login status = %d, want 200", rec.Code)
+	}
+	srv.authLimiter.mu.Lock()
+	defer srv.authLimiter.mu.Unlock()
+	if len(srv.authLimiter.buckets) == 0 {
+		t.Fatal("expected rate-limiter buckets to be recorded for failed login")
+	}
+	for k := range srv.authLimiter.buckets {
+		if len(k) > 128 {
+			t.Fatalf("rate-limiter bucket key length = %d (>128 bytes); raw huge username leaked into map key", len(k))
+		}
 	}
 }
 
@@ -1090,15 +1177,19 @@ func TestRateLimiterCapacityFailClosed(t *testing.T) {
 	rl.lastPrune = now
 
 	// Block an attacker key first.
-	attackerKey := "ipuser:1.2.3.4\x00james"
+	attackerKey := "ipuser:1.2.3.4\x00" + hashRateLimitUser("james")
 	for range defaultAuthIPUserLimit {
-		rl.record(attackerKey)
+		if _, ok, _ := rl.reserve(rateCheck{key: attackerKey, limit: defaultAuthIPUserLimit}); !ok {
+			t.Fatal("seed reserve(attackerKey) failed")
+		}
 	}
-	if lim, _ := rl.limited(rateCheck{key: attackerKey, limit: defaultAuthIPUserLimit}); !lim {
+	if _, ok, _ := rl.reserve(rateCheck{key: attackerKey, limit: defaultAuthIPUserLimit}); ok {
 		t.Fatal("attackerKey should be limited before capacity fill")
 	}
 
-	// Fill authLimiter up to maxRateLimiterBuckets with random keys.
+	// Fill authLimiter up to maxRateLimiterBuckets with one sooner-expiring bucket
+	// (+15s) and the rest at +1m so we also verify capacity Retry-After uses nextExpiry.
+	rl.buckets["flood:soon"] = rateBucket{count: 1, resetAt: now.Add(15 * time.Second)}
 	for i := 0; len(rl.buckets) < maxRateLimiterBuckets; i++ {
 		rl.buckets[fmt.Sprintf("flood:%d", i)] = rateBucket{count: 1, resetAt: now.Add(time.Minute)}
 	}
@@ -1106,27 +1197,31 @@ func TestRateLimiterCapacityFailClosed(t *testing.T) {
 		t.Fatalf("bucket count = %d, want %d", len(rl.buckets), maxRateLimiterBuckets)
 	}
 
-	// Attempting to record or check additional unknown keys MUST NOT wipe/reset
+	// Attempting to reserve additional unknown keys MUST NOT wipe/reset
 	// existing buckets, MUST keep attackerKey blocked, and MUST fail closed for
-	// unknown keys until the window expires.
-	rl.record("flood:overflow")
+	// unknown keys until a bucket expires (reporting nextExpiry as Retry-After).
+	if _, ok, retry := rl.reserve(rateCheck{key: "flood:overflow", limit: defaultAuthIPLimit}); ok || retry != 15*time.Second {
+		t.Fatalf("overflow reserve = (%v, %v), want (false, 15s)", ok, retry)
+	}
 	if len(rl.buckets) != maxRateLimiterBuckets {
-		t.Fatalf("bucket count after overflow record = %d, want %d (must not clear)", len(rl.buckets), maxRateLimiterBuckets)
+		t.Fatalf("bucket count after overflow reserve = %d, want %d (must not clear)", len(rl.buckets), maxRateLimiterBuckets)
 	}
 	if b, ok := rl.buckets[attackerKey]; !ok || b.count != defaultAuthIPUserLimit {
 		t.Fatalf("attackerKey bucket = (%+v, %v), want count=%d intact", b, ok, defaultAuthIPUserLimit)
 	}
-	if lim, retry := rl.limited(rateCheck{key: attackerKey, limit: defaultAuthIPUserLimit}); !lim || retry != time.Minute {
-		t.Fatalf("attackerKey limited at capacity = (%v, %v), want (true, 1m)", lim, retry)
+	if _, ok, retry := rl.reserve(rateCheck{key: attackerKey, limit: defaultAuthIPUserLimit}); ok || retry != time.Minute {
+		t.Fatalf("attackerKey reserve at capacity = (%v, %v), want (false, 1m)", ok, retry)
 	}
-	if lim, retry := rl.limited(rateCheck{key: "ip:99.99.99.99", limit: defaultAuthIPLimit}); !lim || retry != time.Minute {
-		t.Fatalf("unknown key limited at capacity = (%v, %v), want (true, 1m)", lim, retry)
+	if _, ok, retry := rl.reserve(rateCheck{key: "ip:99.99.99.99", limit: defaultAuthIPLimit}); ok || retry != 15*time.Second {
+		t.Fatalf("unknown key reserve at capacity = (%v, %v), want (false, 15s)", ok, retry)
 	}
 
-	// Once the window expires, pruning frees capacity and new keys are allowed again.
+	// Once the full window expires, pruning frees capacity and new keys are allowed again.
 	now = now.Add(time.Minute + time.Second)
-	if lim, _ := rl.limited(rateCheck{key: "ip:99.99.99.99", limit: defaultAuthIPLimit}); lim {
+	if refund, ok, _ := rl.reserve(rateCheck{key: "ip:99.99.99.99", limit: defaultAuthIPLimit}); !ok {
 		t.Fatal("unknown key should be allowed after window expires and buckets prune")
+	} else {
+		refund()
 	}
 	if len(rl.buckets) != 0 {
 		t.Fatalf("expected all expired buckets pruned, got %d remaining", len(rl.buckets))

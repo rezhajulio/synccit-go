@@ -38,7 +38,7 @@ with synccit support), set:
 ### Docker
 
 ```sh
-mkdir -p ./data && chown 1000:1000 ./data
+mkdir -p ./data && chown 1000:1000 ./data   # Linux only (not needed on macOS / Docker Desktop)
 docker compose up -d --build
 ./synccit user add james   # or: docker compose exec synccit synccit user add james
 ```

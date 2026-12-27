@@ -403,9 +403,10 @@ func TestCLIRunServeWithContext(t *testing.T) {
 			ready:  make(chan struct{}),
 		}
 
+		shutdownCalled := false
 		done := make(chan int, 1)
 		go func() {
-			done <- runServeWithContext(ctx, []string{"--addr", "127.0.0.1:0", "--db", dbPath}, &outBuf, errBuf)
+			done <- runServeWithContext(ctx, func() { shutdownCalled = true }, []string{"--addr", "127.0.0.1:0", "--db", dbPath}, &outBuf, errBuf)
 		}()
 
 		select {
@@ -428,6 +429,9 @@ func TestCLIRunServeWithContext(t *testing.T) {
 			t.Fatalf("timed out waiting for graceful shutdown: err=%q", errBuf.String())
 		}
 
+		if !shutdownCalled {
+			t.Fatalf("expected onShutdown callback to fire on context cancellation")
+		}
 		if !strings.Contains(errBuf.String(), "shutting down...") {
 			t.Fatalf("expected shutting down log, got: %q", errBuf.String())
 		}
@@ -452,7 +456,7 @@ func TestCLIRunServeWithContext(t *testing.T) {
 		defer ln.Close()
 
 		var outBuf, errBuf bytes.Buffer
-		code := runServeWithContext(context.Background(), []string{"--addr", ln.Addr().String(), "--db", dbPath}, &outBuf, &errBuf)
+		code := runServeWithContext(context.Background(), nil, []string{"--addr", ln.Addr().String(), "--db", dbPath}, &outBuf, &errBuf)
 		if code != 1 {
 			t.Fatalf("port in use: code=%d want 1 (err=%q)", code, errBuf.String())
 		}

@@ -647,10 +647,10 @@ func TestUpgradeLegacyDBCaseInsensitiveUsers(t *testing.T) {
 	}
 	defer st.Close()
 
-	// Verify idx_user_username_nocase was created.
-	exists, err := indexExists(st.DB, "idx_user_username_nocase")
-	if err != nil || !exists {
-		t.Fatalf("indexExists(idx_user_username_nocase) = (%v, %v), want (true, nil)", exists, err)
+	// Verify idx_user_username_nocase was created with UNIQUE + COLLATE NOCASE.
+	def, exists, err := indexSQL(st.DB, "idx_user_username_nocase")
+	if err != nil || !exists || !strings.Contains(strings.ToUpper(def), "UNIQUE") || !strings.Contains(strings.ToUpper(def), "NOCASE") {
+		t.Fatalf("indexSQL(idx_user_username_nocase) = (%q, %v, %v), want UNIQUE NOCASE index", def, exists, err)
 	}
 
 	// Case-variant duplicate creates must now be rejected.
@@ -764,3 +764,80 @@ func TestUpdatePasswordAndRevokeLogins(t *testing.T) {
 		t.Fatalf("bob login token affected: (%d, %v)", gotUID, err)
 	}
 }
+
+func TestFindLoginUserUpgradesAllDuplicateLegacyRows(t *testing.T) {
+	st := openTestStore(t)
+	uid, err := st.CreateUser("james", "hash", "", 100, "test", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const rawTok = "dup-legacy-token-123456"
+	// Seed a hashed row PLUS two duplicate legacy plaintext rows for the same token.
+	if err := st.InsertLoginCode(uid, rawTok, 1000); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := st.DB.Exec(`INSERT INTO logincodes (userid, authhash, lastlogin, created) VALUES (?, ?, 1000, 1000)`, uid, rawTok); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	gotUID, err := st.FindLoginUser("james", rawTok)
+	if err != nil || gotUID != uid {
+		t.Fatalf("FindLoginUser = (%d, %v), want (%d, nil)", gotUID, err, uid)
+	}
+	var remainingPlain int
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM logincodes WHERE userid = ? AND authhash = ?`, uid, rawTok).Scan(&remainingPlain); err != nil {
+		t.Fatal(err)
+	}
+	if remainingPlain != 0 {
+		t.Fatalf("expected all duplicate legacy plaintext rows upgraded, %d remain", remainingPlain)
+	}
+
+	// Exact case-sensitive prefix check: a legacy plaintext token starting with
+	// uppercase "SHA256:" is NOT blocked by the lowercase "sha256:" guard.
+	const upperTok = "SHA256:legacy-weird-token"
+	if _, err := st.DB.Exec(`INSERT INTO logincodes (userid, authhash, lastlogin, created) VALUES (?, ?, 1000, 1000)`, uid, upperTok); err != nil {
+		t.Fatal(err)
+	}
+	if gotUID, err := st.FindLoginUser("james", upperTok); err != nil || gotUID != uid {
+		t.Fatalf("FindLoginUser(SHA256: legacy token) = (%d, %v), want (%d, nil)", gotUID, err, uid)
+	}
+}
+
+func TestUpgradeLegacyDBReplacesNonUniqueSameNameIndexes(t *testing.T) {
+	dbPath := createLegacyDB(t, func(db *sql.DB) {
+		if _, err := db.Exec(`INSERT INTO user (username, password_hash, created) VALUES ('admin', 'hash1', 100)`); err != nil {
+			t.Fatal(err)
+		}
+		// Pre-existing non-unique indexes with the exact target names must be
+		// replaced with UNIQUE indexes rather than trusted by name alone.
+		if _, err := db.Exec(`CREATE INDEX idx_user_username_nocase ON user(username)`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`CREATE INDEX idx_authcodes_userid_authhash ON authcodes(userid, authhash)`); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open(DB with non-unique same-name indexes) failed: %v", err)
+	}
+	defer st.Close()
+
+	if _, err := st.CreateUser("ADMIN", "hash2", "", 101, "test", ""); !IsUniqueViolation(err) {
+		t.Fatalf("CreateUser(ADMIN) after replacing non-unique index: err = %v, want unique violation", err)
+	}
+	u, err := st.GetUserByUsername("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertAuthCode(u.ID, u.Username, "abc123", "phone", 100, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertAuthCode(u.ID, u.Username, "abc123", "dup", 101, "test"); !IsUniqueViolation(err) {
+		t.Fatalf("duplicate InsertAuthCode after replacing non-unique index: err = %v, want unique violation", err)
+	}
+}
+

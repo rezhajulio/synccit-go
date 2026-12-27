@@ -84,10 +84,10 @@ func Run(args []string, in io.Reader, out, errOut io.Writer) int {
 func runServe(args []string, out, errOut io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return runServeWithContext(ctx, args, out, errOut)
+	return runServeWithContext(ctx, stop, args, out, errOut)
 }
 
-func runServeWithContext(ctx context.Context, args []string, out, errOut io.Writer) int {
+func runServeWithContext(ctx context.Context, onShutdown func(), args []string, out, errOut io.Writer) int {
 	cfg := config.FromEnv()
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(errOut)
@@ -143,6 +143,9 @@ func runServeWithContext(ctx context.Context, args []string, out, errOut io.Writ
 		}
 		return 0
 	case <-ctx.Done():
+		if onShutdown != nil {
+			onShutdown()
+		}
 		fmt.Fprintln(errOut, "shutting down...")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()

@@ -26,8 +26,13 @@ type rateCheck struct {
 	limit int
 }
 
+type reservedSlot struct {
+	key     string
+	resetAt time.Time
+}
+
 // rateLimiter is a lightweight fixed-window in-memory rate limiter with
-// automatic periodic pruning of expired buckets.
+// automatic periodic pruning of expired buckets and atomic check-and-reserve.
 type rateLimiter struct {
 	mu         sync.Mutex
 	window     time.Duration
@@ -78,27 +83,37 @@ func (rl *rateLimiter) pruneLocked(now time.Time) {
 	}
 }
 
-// limited reports whether any checked key has reached its window limit, or
-// cannot be admitted because the bucket table is at capacity (fail-closed,
-// never clearing existing buckets). When limited, it returns the remaining
-// duration until retry is allowed.
-func (rl *rateLimiter) limited(checks ...rateCheck) (bool, time.Duration) {
+// reserve atomically checks all rate limits and increments every checked
+// bucket while holding the limiter lock, preventing concurrent bursts from
+// bypassing the window cap. Callers should invoke the returned refund func
+// when the attempt turns out not to be a failure (e.g. valid password, DB
+// error, or canceled context).
+//
+// When the bucket table is at capacity after pruning, existing active buckets
+// remain intact and any check requiring a new bucket fails closed rather than
+// clearing the table.
+func (rl *rateLimiter) reserve(checks ...rateCheck) (refund func(), ok bool, retryAfter time.Duration) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
 	now := rl.now()
 	rl.pruneLocked(now)
 
-	atCapacity := len(rl.buckets) >= maxRateLimiterBuckets
-	var retryAfter time.Duration
-	isLimited := false
+	capRetry := rl.window
+	if !rl.nextExpiry.IsZero() {
+		if rem := rl.nextExpiry.Sub(now); rem > 0 {
+			capRetry = rem
+		}
+	}
 
+	isLimited := false
+	newBuckets := 0
 	for _, c := range checks {
 		if c.key == "" {
 			continue
 		}
-		b, ok := rl.buckets[c.key]
-		if ok && now.Before(b.resetAt) {
+		b, exists := rl.buckets[c.key]
+		if exists && now.Before(b.resetAt) {
 			if b.count >= c.limit {
 				isLimited = true
 				if rem := b.resetAt.Sub(now); rem > retryAfter {
@@ -107,38 +122,63 @@ func (rl *rateLimiter) limited(checks ...rateCheck) (bool, time.Duration) {
 			}
 			continue
 		}
-		if atCapacity {
-			isLimited = true
-			if rl.window > retryAfter {
-				retryAfter = rl.window
+		if !exists {
+			newBuckets++
+		}
+	}
+	if !isLimited && newBuckets > 0 && len(rl.buckets)+newBuckets > maxRateLimiterBuckets {
+		isLimited = true
+		if capRetry > retryAfter {
+			retryAfter = capRetry
+		}
+	}
+	if isLimited {
+		return func() {}, false, retryAfter
+	}
+
+	reserved := make([]reservedSlot, 0, len(checks))
+	for _, c := range checks {
+		if c.key == "" {
+			continue
+		}
+		b, exists := rl.buckets[c.key]
+		if exists && now.Before(b.resetAt) {
+			b.count++
+			rl.buckets[c.key] = b
+			reserved = append(reserved, reservedSlot{key: c.key, resetAt: b.resetAt})
+			continue
+		}
+		resetAt := now.Add(rl.window)
+		rl.buckets[c.key] = rateBucket{count: 1, resetAt: resetAt}
+		reserved = append(reserved, reservedSlot{key: c.key, resetAt: resetAt})
+		if len(rl.buckets) >= maxRateLimiterBuckets && (rl.nextExpiry.IsZero() || resetAt.Before(rl.nextExpiry)) {
+			rl.nextExpiry = resetAt
+		}
+	}
+
+	var refunded bool
+	refundFn := func() {
+		rl.mu.Lock()
+		defer rl.mu.Unlock()
+		if refunded {
+			return
+		}
+		refunded = true
+		for _, slot := range reserved {
+			b, exists := rl.buckets[slot.key]
+			if !exists || !b.resetAt.Equal(slot.resetAt) {
+				continue
+			}
+			if b.count <= 1 {
+				delete(rl.buckets, slot.key)
+			} else {
+				b.count--
+				rl.buckets[slot.key] = b
 			}
 		}
-	}
-	return isLimited, retryAfter
-}
-
-// record increments the counter for each non-empty key, pruning expired
-// buckets when needed. At capacity, existing buckets are updated in place
-// while new keys are ignored rather than wiping the table.
-func (rl *rateLimiter) record(keys ...string) {
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
-
-	now := rl.now()
-	rl.pruneLocked(now)
-
-	for _, k := range keys {
-		if k == "" {
-			continue
-		}
-		b, ok := rl.buckets[k]
-		if ok && now.Before(b.resetAt) {
-			b.count++
-			rl.buckets[k] = b
-			continue
-		}
-		if ok || len(rl.buckets) < maxRateLimiterBuckets {
-			rl.buckets[k] = rateBucket{count: 1, resetAt: now.Add(rl.window)}
+		if len(rl.buckets) < maxRateLimiterBuckets {
+			rl.nextExpiry = time.Time{}
 		}
 	}
+	return refundFn, true, 0
 }

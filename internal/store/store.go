@@ -145,16 +145,15 @@ var schemaStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_apps_platform ON apps(platform)`,
 }
 
-func indexExists(db *sql.DB, name string) (bool, error) {
-	var found string
-	err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?`, name).Scan(&found)
+func indexSQL(db *sql.DB, name string) (sqlDef string, exists bool, err error) {
+	err = db.QueryRow(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'index' AND name = ?`, name).Scan(&sqlDef)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return "", false, nil
 	}
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
-	return true, nil
+	return sqlDef, true, nil
 }
 
 // ensureCaseInsensitiveUserIndex creates a UNIQUE COLLATE NOCASE index on
@@ -163,11 +162,12 @@ func indexExists(db *sql.DB, name string) (bool, error) {
 // case-variant usernames already exist, it fails with an actionable error
 // instead of silently allowing ambiguous lookups or deleting accounts.
 func ensureCaseInsensitiveUserIndex(db *sql.DB) error {
-	exists, err := indexExists(db, "idx_user_username_nocase")
+	def, exists, err := indexSQL(db, "idx_user_username_nocase")
 	if err != nil {
 		return err
 	}
-	if exists {
+	upper := strings.ToUpper(def)
+	if exists && strings.Contains(upper, "UNIQUE") && strings.Contains(upper, "NOCASE") {
 		return nil
 	}
 	rows, err := db.Query(`SELECT LOWER(username) FROM user GROUP BY LOWER(username) HAVING COUNT(*) > 1 ORDER BY LOWER(username) LIMIT 5`)
@@ -193,6 +193,11 @@ func ensureCaseInsensitiveUserIndex(db *sql.DB) error {
 	if len(dupes) > 0 {
 		return fmt.Errorf("cannot enforce case-insensitive usernames due to existing case-variant duplicate users: [%s]", strings.Join(dupes, ", "))
 	}
+	if exists {
+		if _, err := db.Exec(`DROP INDEX IF EXISTS idx_user_username_nocase`); err != nil {
+			return err
+		}
+	}
 	_, err = db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_user_username_nocase ON user(username COLLATE NOCASE)`)
 	return err
 }
@@ -201,11 +206,11 @@ func ensureCaseInsensitiveUserIndex(db *sql.DB) error {
 // (userid, authhash) rows keeping the earliest row, then creates the unique
 // index on authcodes(userid, authhash).
 func ensureAuthCodesUniqueIndex(db *sql.DB) error {
-	exists, err := indexExists(db, "idx_authcodes_userid_authhash")
+	def, exists, err := indexSQL(db, "idx_authcodes_userid_authhash")
 	if err != nil {
 		return err
 	}
-	if exists {
+	if exists && strings.Contains(strings.ToUpper(def), "UNIQUE") {
 		return nil
 	}
 	tx, err := db.Begin()
@@ -213,6 +218,11 @@ func ensureAuthCodesUniqueIndex(db *sql.DB) error {
 		return err
 	}
 	defer tx.Rollback()
+	if exists {
+		if _, err := tx.Exec(`DROP INDEX IF EXISTS idx_authcodes_userid_authhash`); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.Exec(`DELETE FROM authcodes WHERE id NOT IN (SELECT MIN(id) FROM authcodes GROUP BY userid, authhash)`); err != nil {
 		return err
 	}
@@ -476,15 +486,16 @@ func (s *Store) FindLoginUser(username, token string) (int64, error) {
 		return 0, ErrNotFound
 	}
 	hashed := hashLoginToken(token)
-	var loginID, userID int64
+	var userID int64
 	var storedHash string
 	err := s.DB.QueryRow(
-		`SELECT logincodes.id, user.id, logincodes.authhash
+		`SELECT user.id, logincodes.authhash
 		 FROM logincodes JOIN user ON user.id = logincodes.userid
 		 WHERE user.username = ? COLLATE NOCASE
-		   AND (logincodes.authhash = ? OR (logincodes.authhash = ? AND logincodes.authhash NOT LIKE 'sha256:%'))
+		   AND (logincodes.authhash = ? OR (logincodes.authhash = ? AND substr(logincodes.authhash, 1, 7) <> 'sha256:'))
+		 ORDER BY CASE WHEN substr(logincodes.authhash, 1, 7) <> 'sha256:' THEN 0 ELSE 1 END
 		 LIMIT 1`,
-		username, hashed, token).Scan(&loginID, &userID, &storedHash)
+		username, hashed, token).Scan(&userID, &storedHash)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, ErrNotFound
 	}
@@ -492,8 +503,12 @@ func (s *Store) FindLoginUser(username, token string) (int64, error) {
 		return 0, err
 	}
 	if !strings.HasPrefix(storedHash, "sha256:") {
-		// Best-effort transparent upgrade of legacy plaintext login token.
-		_, _ = s.DB.Exec(`UPDATE logincodes SET authhash = ? WHERE id = ?`, hashed, loginID)
+		// Best-effort transparent upgrade of all matching legacy plaintext rows
+		// for this user so duplicate plaintext entries don't remain unhashed.
+		_, _ = s.DB.Exec(
+			`UPDATE logincodes SET authhash = ?
+			 WHERE userid = ? AND authhash = ? AND substr(authhash, 1, 7) <> 'sha256:'`,
+			hashed, userID, token)
 	}
 	return userID, nil
 }

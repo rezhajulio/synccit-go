@@ -98,30 +98,32 @@ func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
 // accountLogin implements mode=login: verify username+password and mint a
 // login token stored in logincodes.
 func (s *Server) accountLogin(w http.ResponseWriter, r *http.Request, req *requestData, f format) {
-	if limited, retryAfter := s.authRateLimited(r, req.Username); limited {
+	refund, ok, retryAfter := s.reserveAuthAttempt(r, req.Username)
+	if !ok {
 		writeTooManyRequests(w, f, retryAfter)
 		return
 	}
 	u, err := s.store.GetUserByUsername(req.Username)
 	if errors.Is(err, store.ErrNotFound) {
-		s.recordAuthFailure(r, req.Username)
 		writeError(w, f, "user not found")
 		return
 	}
 	if err != nil {
+		refund()
 		writeError(w, f, "database error")
 		return
 	}
 	matched, canceled := s.verifyPassword(r.Context(), u, req.Password)
 	if canceled {
+		refund()
 		writeErrorStatus(w, http.StatusServiceUnavailable, f, "request canceled")
 		return
 	}
 	if !matched {
-		s.recordAuthFailure(r, req.Username)
 		writeError(w, f, "username or password incorrect")
 		return
 	}
+	refund()
 	token, err := auth.GenerateLoginToken()
 	if err != nil {
 		writeError(w, f, "database error")

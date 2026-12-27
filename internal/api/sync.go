@@ -25,21 +25,29 @@ func (s *Server) checkAuth(w http.ResponseWriter, r *http.Request, username, aut
 	if ac, err := s.store.FindAuthCode(username, authStr); err == nil {
 		return authIdentity{userID: ac.UserID, device: ac.Description}, true
 	}
-	if limited, retryAfter := s.authRateLimited(r, username); limited {
+	refund, ok, retryAfter := s.reserveAuthAttempt(r, username)
+	if !ok {
 		writeTooManyRequests(w, f, retryAfter)
 		return authIdentity{}, false
 	}
-	if u, err := s.store.GetUserByUsername(username); err == nil {
-		matched, canceled := s.verifyPassword(r.Context(), u, authStr)
-		if canceled {
-			writeErrorStatus(w, http.StatusServiceUnavailable, f, "request canceled")
-			return authIdentity{}, false
+	u, err := s.store.GetUserByUsername(username)
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			refund()
 		}
-		if matched {
-			return authIdentity{userID: u.ID, device: "none"}, true
-		}
+		writeError(w, f, "not authorized")
+		return authIdentity{}, false
 	}
-	s.recordAuthFailure(r, username)
+	matched, canceled := s.verifyPassword(r.Context(), u, authStr)
+	if canceled {
+		refund()
+		writeErrorStatus(w, http.StatusServiceUnavailable, f, "request canceled")
+		return authIdentity{}, false
+	}
+	if matched {
+		refund()
+		return authIdentity{userID: u.ID, device: "none"}, true
+	}
 	writeError(w, f, "not authorized")
 	return authIdentity{}, false
 }
@@ -51,30 +59,32 @@ func (s *Server) syncAddAuth(w http.ResponseWriter, r *http.Request, req *reques
 		writeError(w, f, "device name too long")
 		return
 	}
-	if limited, retryAfter := s.authRateLimited(r, req.Username); limited {
+	refund, ok, retryAfter := s.reserveAuthAttempt(r, req.Username)
+	if !ok {
 		writeTooManyRequests(w, f, retryAfter)
 		return
 	}
 	u, err := s.store.GetUserByUsername(req.Username)
 	if errors.Is(err, store.ErrNotFound) {
-		s.recordAuthFailure(r, req.Username)
 		writeError(w, f, "user not found")
 		return
 	}
 	if err != nil {
+		refund()
 		writeError(w, f, "database error")
 		return
 	}
 	matched, canceled := s.verifyPassword(r.Context(), u, req.Password)
 	if canceled {
+		refund()
 		writeErrorStatus(w, http.StatusServiceUnavailable, f, "request canceled")
 		return
 	}
 	if !matched {
-		s.recordAuthFailure(r, req.Username)
 		writeError(w, f, "username or password incorrect")
 		return
 	}
+	refund()
 	code, err := s.addAuthCode(u.ID, u.Username, req.Device, req.Dev)
 	if err != nil {
 		writeError(w, f, "database error")

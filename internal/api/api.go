@@ -9,6 +9,8 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"encoding/xml"
@@ -518,27 +520,22 @@ func (s *Server) releasePWSem() {
 	}
 }
 
-func (s *Server) authRateLimited(r *http.Request, username string) (bool, time.Duration) {
+func hashRateLimitUser(username string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(username)))
+	return hex.EncodeToString(sum[:16])
+}
+
+func (s *Server) reserveAuthAttempt(r *http.Request, username string) (refund func(), ok bool, retryAfter time.Duration) {
 	if s.authLimiter == nil {
-		return false, 0
+		return func() {}, true, 0
 	}
 	ip := remoteIP(r)
-	ipUserKey := "ipuser:" + ip + "\x00" + strings.ToLower(username)
+	ipUserKey := "ipuser:" + ip + "\x00" + hashRateLimitUser(username)
 	ipKey := "ip:" + ip
-	return s.authLimiter.limited(
+	return s.authLimiter.reserve(
 		rateCheck{key: ipUserKey, limit: defaultAuthIPUserLimit},
 		rateCheck{key: ipKey, limit: defaultAuthIPLimit},
 	)
-}
-
-func (s *Server) recordAuthFailure(r *http.Request, username string) {
-	if s.authLimiter == nil {
-		return
-	}
-	ip := remoteIP(r)
-	ipUserKey := "ipuser:" + ip + "\x00" + strings.ToLower(username)
-	ipKey := "ip:" + ip
-	s.authLimiter.record(ipUserKey, ipKey)
 }
 
 func writeTooManyRequests(w http.ResponseWriter, f format, retryAfter time.Duration) {
@@ -583,17 +580,21 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request, req *requ
 		writeError(w, f, msg)
 		return
 	}
+	refundReg := func() {}
 	if s.authLimiter != nil {
 		regKey := "reg:" + remoteIP(r)
-		if limited, retryAfter := s.authLimiter.limited(rateCheck{key: regKey, limit: defaultRegIPLimit}); limited {
+		var ok bool
+		var retryAfter time.Duration
+		refundReg, ok, retryAfter = s.authLimiter.reserve(rateCheck{key: regKey, limit: defaultRegIPLimit})
+		if !ok {
 			writeTooManyRequests(w, f, retryAfter)
 			return
 		}
-		s.authLimiter.record(regKey)
 	}
 	hash, err := s.hashPassword(r.Context(), req.Password)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			refundReg()
 			writeErrorStatus(w, http.StatusServiceUnavailable, f, "request canceled")
 			return
 		}
