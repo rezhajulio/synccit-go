@@ -7,9 +7,12 @@
 package store
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	_ "modernc.org/sqlite"
@@ -80,7 +83,7 @@ type LinkUpdate struct {
 var schemaStatements = []string{
 	`CREATE TABLE IF NOT EXISTS user (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		username TEXT UNIQUE NOT NULL,
+		username TEXT UNIQUE NOT NULL COLLATE NOCASE,
 		password_hash TEXT NOT NULL,
 		email TEXT,
 		lastlogin INTEGER DEFAULT 0,
@@ -142,6 +145,93 @@ var schemaStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_apps_platform ON apps(platform)`,
 }
 
+func indexSQL(db *sql.DB, name string) (sqlDef string, exists bool, err error) {
+	err = db.QueryRow(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'index' AND name = ?`, name).Scan(&sqlDef)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return sqlDef, true, nil
+}
+
+// ensureCaseInsensitiveUserIndex creates a UNIQUE COLLATE NOCASE index on
+// user(username) so upgraded pre-existing databases enforce case-insensitive
+// uniqueness and can use the index for COLLATE NOCASE lookups. If colliding
+// case-variant usernames already exist, it fails with an actionable error
+// instead of silently allowing ambiguous lookups or deleting accounts.
+func ensureCaseInsensitiveUserIndex(db *sql.DB) error {
+	def, exists, err := indexSQL(db, "idx_user_username_nocase")
+	if err != nil {
+		return err
+	}
+	upper := strings.ToUpper(def)
+	if exists && strings.Contains(upper, "UNIQUE") && strings.Contains(upper, "NOCASE") {
+		return nil
+	}
+	rows, err := db.Query(`SELECT LOWER(username) FROM user GROUP BY LOWER(username) HAVING COUNT(*) > 1 ORDER BY LOWER(username) LIMIT 5`)
+	if err != nil {
+		return err
+	}
+	var dupes []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return err
+		}
+		dupes = append(dupes, name)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if len(dupes) > 0 {
+		return fmt.Errorf("cannot enforce case-insensitive usernames due to existing case-variant duplicate users: [%s]", strings.Join(dupes, ", "))
+	}
+	if exists {
+		if _, err := db.Exec(`DROP INDEX IF EXISTS idx_user_username_nocase`); err != nil {
+			return err
+		}
+	}
+	_, err = db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_user_username_nocase ON user(username COLLATE NOCASE)`)
+	return err
+}
+
+// ensureAuthCodesUniqueIndex deduplicates pre-existing duplicate
+// (userid, authhash) rows keeping the earliest row, then creates the unique
+// index on authcodes(userid, authhash).
+func ensureAuthCodesUniqueIndex(db *sql.DB) error {
+	def, exists, err := indexSQL(db, "idx_authcodes_userid_authhash")
+	if err != nil {
+		return err
+	}
+	if exists && strings.Contains(strings.ToUpper(def), "UNIQUE") {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if exists {
+		if _, err := tx.Exec(`DROP INDEX IF EXISTS idx_authcodes_userid_authhash`); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`DELETE FROM authcodes WHERE id NOT IN (SELECT MIN(id) FROM authcodes GROUP BY userid, authhash)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_authcodes_userid_authhash ON authcodes(userid, authhash)`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // Open opens (creating if needed) the SQLite database at path, applies the
 // required pragmas, and creates the schema if it does not exist yet.
 func Open(path string) (*Store, error) {
@@ -169,6 +259,14 @@ func Open(path string) (*Store, error) {
 			db.Close()
 			return nil, fmt.Errorf("schema: %w", err)
 		}
+	}
+	if err := ensureCaseInsensitiveUserIndex(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("schema: %w", err)
+	}
+	if err := ensureAuthCodesUniqueIndex(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("schema: %w", err)
 	}
 	return s, nil
 }
@@ -203,7 +301,7 @@ func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 
 // GetUserByUsername returns the user with the given username, or ErrNotFound.
 func (s *Store) GetUserByUsername(username string) (*User, error) {
-	return scanUser(s.DB.QueryRow(`SELECT `+userColumns+` FROM user WHERE username = ? LIMIT 1`, username))
+	return scanUser(s.DB.QueryRow(`SELECT `+userColumns+` FROM user WHERE username = ? COLLATE NOCASE LIMIT 1`, username))
 }
 
 // GetUserByID returns the user with the given id, or ErrNotFound.
@@ -227,10 +325,27 @@ func (s *Store) CreateUser(username, passwordHash, email string, created int64, 
 func IsUniqueViolation(err error) bool { return isUniqueViolation(err) }
 
 // UpdatePasswordHash replaces a user's stored password hash (used for the
-// transparent legacy->argon2id rehash and for `user passwd`).
+// transparent legacy->argon2id rehash during login without revoking sessions).
 func (s *Store) UpdatePasswordHash(userID int64, hash string) error {
 	_, err := s.DB.Exec(`UPDATE user SET password_hash = ? WHERE id = ?`, hash, userID)
 	return err
+}
+
+// UpdatePasswordAndRevokeLogins replaces a user's stored password hash and
+// deletes all of their account-API login tokens in a single transaction.
+func (s *Store) UpdatePasswordAndRevokeLogins(userID int64, hash string) error {
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE user SET password_hash = ? WHERE id = ?`, hash, userID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM logincodes WHERE userid = ?`, userID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ListUsers returns all users ordered by id.
@@ -274,7 +389,8 @@ func (s *Store) DeleteUserCascade(userID int64) error {
 
 // ---- authcodes ----
 
-// InsertAuthCode creates a device auth code for a user.
+// InsertAuthCode creates a device auth code for a user. It returns an error
+// satisfying IsUniqueViolation when (userid, authhash) already exists.
 func (s *Store) InsertAuthCode(userID int64, username, code, description string, created int64, createdBy string) error {
 	_, err := s.DB.Exec(
 		`INSERT INTO authcodes (userid, username, authhash, description, created, createdby) VALUES (?, ?, ?, ?, ?, ?)`,
@@ -286,7 +402,7 @@ func (s *Store) InsertAuthCode(userID int64, username, code, description string,
 func (s *Store) FindAuthCode(username, code string) (*AuthCode, error) {
 	row := s.DB.QueryRow(
 		`SELECT id, userid, username, authhash, description, lastused, created, COALESCE(createdby,'')
-		 FROM authcodes WHERE username = ? AND authhash = ? LIMIT 1`, username, code)
+		 FROM authcodes WHERE username = ? COLLATE NOCASE AND authhash = ? LIMIT 1`, username, code)
 	ac := &AuthCode{}
 	err := row.Scan(&ac.ID, &ac.UserID, &ac.Username, &ac.AuthHash, &ac.Description, &ac.LastUsed, &ac.Created, &ac.CreatedBy)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -327,7 +443,7 @@ func (s *Store) ListAuthCodesByUserID(userID int64) ([]*AuthCode, error) {
 func (s *Store) ListAuthCodesByUsername(username string) ([]*AuthCode, error) {
 	rows, err := s.DB.Query(
 		`SELECT id, userid, username, authhash, description, lastused, created, COALESCE(createdby,'')
-		 FROM authcodes WHERE username = ? ORDER BY id`, username)
+		 FROM authcodes WHERE username = ? COLLATE NOCASE ORDER BY id`, username)
 	if err != nil {
 		return nil, err
 	}
@@ -337,7 +453,7 @@ func (s *Store) ListAuthCodesByUsername(username string) ([]*AuthCode, error) {
 // DeleteAuthCode removes one auth code; returns rows affected.
 func (s *Store) DeleteAuthCode(userID int64, username, code string) (int64, error) {
 	res, err := s.DB.Exec(
-		`DELETE FROM authcodes WHERE userid = ? AND username = ? AND authhash = ?`,
+		`DELETE FROM authcodes WHERE userid = ? AND username = ? COLLATE NOCASE AND authhash = ?`,
 		userID, username, code)
 	if err != nil {
 		return 0, err
@@ -347,26 +463,60 @@ func (s *Store) DeleteAuthCode(userID int64, username, code string) (int64, erro
 
 // ---- logincodes ----
 
-// InsertLoginCode stores an account-API login token for a user.
+func hashLoginToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// InsertLoginCode stores an account-API login token for a user, hashed at rest.
 func (s *Store) InsertLoginCode(userID int64, token string, now int64) error {
 	_, err := s.DB.Exec(
 		`INSERT INTO logincodes (userid, authhash, lastlogin, created) VALUES (?, ?, ?, ?)`,
-		userID, token, now, now)
+		userID, hashLoginToken(token), now, now)
 	return err
 }
 
 // FindLoginUser resolves an account-API login token to a user id, joining
-// logincodes and user exactly like the original checkAuth().
+// logincodes and user exactly like the original checkAuth(). Matches both
+// sha256-hashed tokens and pre-existing legacy plaintext rows (never matching
+// a stored sha256:... hash directly as a bearer token), transparently upgrading
+// matched legacy plaintext rows to hashed-at-rest.
 func (s *Store) FindLoginUser(username, token string) (int64, error) {
+	if token == "" {
+		return 0, ErrNotFound
+	}
+	hashed := hashLoginToken(token)
 	var userID int64
+	var storedHash string
 	err := s.DB.QueryRow(
-		`SELECT user.id FROM logincodes JOIN user ON user.id = logincodes.userid
-		 WHERE user.username = ? AND logincodes.authhash = ? LIMIT 1`,
-		username, token).Scan(&userID)
+		`SELECT user.id, logincodes.authhash
+		 FROM logincodes JOIN user ON user.id = logincodes.userid
+		 WHERE user.username = ? COLLATE NOCASE
+		   AND (logincodes.authhash = ? OR (logincodes.authhash = ? AND substr(logincodes.authhash, 1, 7) <> 'sha256:'))
+		 ORDER BY CASE WHEN substr(logincodes.authhash, 1, 7) <> 'sha256:' THEN 0 ELSE 1 END
+		 LIMIT 1`,
+		username, hashed, token).Scan(&userID, &storedHash)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, ErrNotFound
 	}
-	return userID, err
+	if err != nil {
+		return 0, err
+	}
+	if !strings.HasPrefix(storedHash, "sha256:") {
+		// Best-effort transparent upgrade of all matching legacy plaintext rows
+		// for this user so duplicate plaintext entries don't remain unhashed.
+		_, _ = s.DB.Exec(
+			`UPDATE logincodes SET authhash = ?
+			 WHERE userid = ? AND authhash = ? AND substr(authhash, 1, 7) <> 'sha256:'`,
+			hashed, userID, token)
+	}
+	return userID, nil
+}
+
+// DeleteLoginCodesByUserID revokes all account-API login tokens for a user.
+func (s *Store) DeleteLoginCodesByUserID(userID int64) error {
+	_, err := s.DB.Exec(`DELETE FROM logincodes WHERE userid = ?`, userID)
+	return err
 }
 
 // ---- links ----
@@ -378,11 +528,15 @@ func (s *Store) FindLoginUser(username, token string) (int64, error) {
 //     comment count is part of the update;
 //   - lastvisit/firstvisit move only when the link itself is marked;
 //   - firstvisit is set on first mark and never overwritten afterwards;
-//   - lastcall always becomes the calling device, developers appends the dev.
+//   - lastcall always becomes the calling device, developers appends the dev
+//     if non-empty and not already present.
 //
 // Updates for link ids shorter than 6 characters are skipped (the caller
 // still counts them in its response, like the original).
 func (s *Store) UpsertLinks(userID int64, dev, device string, updates []LinkUpdate, now int64) error {
+	if len(updates) == 0 {
+		return nil
+	}
 	tx, err := s.DB.Begin()
 	if err != nil {
 		return err
@@ -397,8 +551,12 @@ func (s *Store) UpsertLinks(userID int64, dev, device string, updates []LinkUpda
 			lastvisit        = CASE WHEN ? THEN excluded.lastvisit ELSE lastvisit END,
 			firstvisit       = CASE WHEN ? THEN (CASE WHEN firstvisit = 0 THEN excluded.lastvisit ELSE firstvisit END) ELSE firstvisit END,
 			lastcall         = excluded.lastcall,
-			developers       = CASE WHEN developers IS NULL OR developers = '' THEN excluded.developers
-			                        ELSE developers || ', ' || excluded.developers END`)
+			developers       = CASE
+				WHEN excluded.developers = '' THEN developers
+				WHEN developers IS NULL OR developers = '' THEN excluded.developers
+				WHEN INSTR(', ' || developers || ', ', ', ' || excluded.developers || ', ') > 0 THEN developers
+				ELSE developers || ', ' || excluded.developers
+			END`)
 	if err != nil {
 		return err
 	}
@@ -452,28 +610,63 @@ func scanLinks(rows *sql.Rows) ([]*Link, error) {
 	return out, rows.Err()
 }
 
-// ReadLinks returns the given user's rows for the requested link ids.
+const readLinksChunkSize = 500
+
+// ReadLinks returns the given user's rows for the requested link ids,
+// ordered by row id.
 func (s *Store) ReadLinks(userID int64, ids []string) ([]*Link, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
-	args := make([]any, 0, len(ids)+1)
-	args = append(args, userID)
+	unique := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
 	for _, id := range ids {
-		args = append(args, id)
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
 	}
-	rows, err := s.DB.Query(
-		`SELECT `+linkColumns+` FROM links WHERE userid = ? AND linkid IN (`+placeholders+`) ORDER BY id`, args...)
-	if err != nil {
-		return nil, err
+	var out []*Link
+	chunks := 0
+	for start := 0; start < len(unique); start += readLinksChunkSize {
+		end := start + readLinksChunkSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		chunks++
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, userID)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		rows, err := s.DB.Query(
+			`SELECT `+linkColumns+` FROM links WHERE userid = ? AND linkid IN (`+placeholders+`) ORDER BY id`, args...)
+		if err != nil {
+			return nil, err
+		}
+		batch, err := scanLinks(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, batch...)
 	}
-	return scanLinks(rows)
+	if chunks > 1 {
+		sort.Slice(out, func(i, j int) bool {
+			return out[i].ID < out[j].ID
+		})
+	}
+	return out, nil
 }
 
 // HistoryLinks returns a user's links changed at/after time (when time > 0),
 // paged by offset with a page size of 100, like the original historyLinks().
 func (s *Store) HistoryLinks(userID, since, offset int64) ([]*Link, error) {
+	if offset < 0 {
+		offset = 0
+	}
 	var rows *sql.Rows
 	var err error
 	if since > 0 {

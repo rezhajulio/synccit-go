@@ -8,16 +8,35 @@ package api
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"encoding/xml"
+	"errors"
+	"math"
+	"mime"
 	"net"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/rezhajulio/synccit-go/internal/auth"
 	"github.com/rezhajulio/synccit-go/internal/store"
+)
+
+const (
+	maxRequestBodyBytes  = 2 << 20 // 2 MiB
+	maxLinksPerRequest   = 5000
+	maxDevicesPerRequest = 500
+	maxDevLen            = 128
+	maxDeviceLen         = 128
+	maxLinkIDLen         = 64
+	maxAuthCodeRetries   = 5
 )
 
 // Output formats, mirroring the original type=json / type=xml / plain text.
@@ -33,11 +52,34 @@ const (
 type Server struct {
 	store             *store.Store
 	allowRegistration bool
+	pwSem             chan struct{}
+	authLimiter       *rateLimiter
 }
 
 // NewServer builds a Server over the given store.
 func NewServer(st *store.Store, allowRegistration bool) *Server {
-	return &Server{store: st, allowRegistration: allowRegistration}
+	semCap := max(2, min(4, runtime.NumCPU()))
+	return &Server{
+		store:             st,
+		allowRegistration: allowRegistration,
+		pwSem:             make(chan struct{}, semCap),
+		authLimiter:       newRateLimiter(defaultAuthRateWindow),
+	}
+}
+
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Access-Control-Allow-Origin", "*")
+		h.Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+		h.Set("Access-Control-Allow-Headers", "Content-Type")
+		h.Set("Access-Control-Expose-Headers", "X-API, X-Revision, X-Success, X-Error")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Handler returns the HTTP routing table: the original .php paths plus clean
@@ -50,7 +92,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /account", s.handleAccount)
 	mux.HandleFunc("POST /api/apps.php", s.handleApps)
 	mux.HandleFunc("POST /apps", s.handleApps)
-	return mux
+	return withCORS(mux)
 }
 
 // ---- shared request representation ----
@@ -118,10 +160,42 @@ func parseFlexBool(b []byte) bool {
 	return false
 }
 
-func parseFlexIntValue(b []byte) int64 {
-	var f flexInt
-	_ = f.UnmarshalJSON(b)
-	return int64(f)
+func parseOptionalFlexInt(b []byte) (int64, bool) {
+	b = bytes.TrimSpace(b)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
+		return 0, false
+	}
+	if b[0] == '"' {
+		var str string
+		if err := json.Unmarshal(b, &str); err != nil {
+			return 0, false
+		}
+		v, err := strconv.ParseInt(strings.TrimSpace(str), 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		return v, true
+	}
+	var n int64
+	if err := json.Unmarshal(b, &n); err == nil {
+		return n, true
+	}
+	var fl float64
+	if err := json.Unmarshal(b, &fl); err == nil && !math.IsNaN(fl) && !math.IsInf(fl, 0) && fl >= float64(math.MinInt64) && fl < float64(math.MaxInt64) {
+		return int64(fl), true
+	}
+	return 0, false
+}
+
+func truncateBytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func (l *flexLink) UnmarshalJSON(b []byte) error {
@@ -137,9 +211,11 @@ func (l *flexLink) UnmarshalJSON(b []byte) error {
 			l.input.ID = strings.Trim(string(v), `"`)
 		}
 	}
-	if v, ok := raw["comments"]; ok && string(v) != "null" {
-		l.input.CommentsPresent = true
-		l.input.Comments = parseFlexIntValue(v)
+	if v, ok := raw["comments"]; ok {
+		if n, ok := parseOptionalFlexInt(v); ok {
+			l.input.CommentsPresent = true
+			l.input.Comments = n
+		}
 	}
 	if v, ok := raw["both"]; ok {
 		l.input.Both = parseFlexBool(v)
@@ -180,7 +256,7 @@ func (j *jsonRequest) toRequestData() *requestData {
 		Offset:   int64(j.Offset),
 	}
 	if j.Dev != nil {
-		rd.Dev = *j.Dev
+		rd.Dev = truncateBytes(*j.Dev, maxDevLen)
 	}
 	for _, l := range j.Links {
 		rd.Links = append(rd.Links, l.input)
@@ -229,15 +305,17 @@ func (x *xmlRequest) toRequestData() *requestData {
 		Device:   x.Device,
 	}
 	if x.Dev != nil {
-		rd.Dev = *x.Dev
+		rd.Dev = truncateBytes(*x.Dev, maxDevLen)
 	}
 	rd.Time, _ = strconv.ParseInt(strings.TrimSpace(x.Time), 10, 64)
 	rd.Offset, _ = strconv.ParseInt(strings.TrimSpace(x.Offset), 10, 64)
 	for _, l := range x.Links {
 		li := linkInput{ID: l.ID}
 		if l.Comments != nil {
-			li.CommentsPresent = true
-			li.Comments, _ = strconv.ParseInt(strings.TrimSpace(*l.Comments), 10, 64)
+			if n, err := strconv.ParseInt(strings.TrimSpace(*l.Comments), 10, 64); err == nil {
+				li.CommentsPresent = true
+				li.Comments = n
+			}
 		}
 		if l.Both != nil {
 			v := strings.TrimSpace(*l.Both)
@@ -251,25 +329,60 @@ func (x *xmlRequest) toRequestData() *requestData {
 	return rd
 }
 
+// parseFormRequest caps the request body size and parses either
+// multipart/form-data or application/x-www-form-urlencoded forms.
+// Callers should defer the returned cleanup function to remove any temporary
+// files created during multipart parsing.
+func parseFormRequest(w http.ResponseWriter, r *http.Request) (cleanup func(), err error) {
+	cleanup = func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	}
+	if ct := r.Header.Get("Content-Type"); ct != "" {
+		if mediaType, _, err := mime.ParseMediaType(ct); err == nil && mediaType == "multipart/form-data" {
+			return cleanup, r.ParseMultipartForm(maxRequestBodyBytes)
+		}
+	}
+	return cleanup, r.ParseForm()
+}
+
+func writeFormParseError(w http.ResponseWriter, f format, err error) {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		writeErrorStatus(w, http.StatusRequestEntityTooLarge, f, "request too large")
+		return
+	}
+	writeErrorStatus(w, http.StatusBadRequest, f, "bad request")
+}
+
 // parseDataRequest parses a request carrying a POST form field `data`
 // (JSON or XML). It reports false when an error response has already been
 // written (or when there is no data field at all — the caller decides what
-// that means).
-func parseDataRequest(w http.ResponseWriter, r *http.Request) (rd *requestData, f format, hasData bool, ok bool) {
-	_ = r.ParseForm()
+// that means). Callers should defer the returned cleanup function.
+func parseDataRequest(w http.ResponseWriter, r *http.Request) (rd *requestData, f format, hasData bool, cleanup func(), ok bool) {
+	cleanup, err := parseFormRequest(w, r)
+	if err != nil {
+		writeFormParseError(w, formatText, err)
+		return nil, formatText, false, cleanup, false
+	}
 	_, hasData = r.PostForm["data"]
 	if !hasData {
-		return nil, formatText, false, true
+		return nil, formatText, false, cleanup, true
 	}
-	data := r.PostForm.Get("data")
-	if strings.HasPrefix(data, "<?xml") || strings.EqualFold(r.Form.Get("type"), "xml") {
+	data := strings.TrimPrefix(r.PostForm.Get("data"), "\xef\xbb\xbf")
+	trimmed := strings.TrimSpace(data)
+	if strings.HasPrefix(trimmed, "<?xml") || strings.EqualFold(r.Form.Get("type"), "xml") {
 		f = formatXML
 		var xr xmlRequest
-		if err := xml.Unmarshal([]byte(data), &xr); err != nil {
+		if err := xml.Unmarshal([]byte(trimmed), &xr); err != nil {
 			writeError(w, formatXML, "xml error")
-			return nil, f, true, false
+			return nil, f, true, cleanup, false
 		}
-		return xr.toRequestData(), f, true, true
+		return xr.toRequestData(), f, true, cleanup, true
 	}
 	f = formatJSON
 	var jr jsonRequest
@@ -277,9 +390,9 @@ func parseDataRequest(w http.ResponseWriter, r *http.Request) (rd *requestData, 
 		// The original prints "json error ".json_last_error(); 4 is PHP's
 		// JSON_ERROR_SYNTAX.
 		writeError(w, formatJSON, "json error 4")
-		return nil, f, true, false
+		return nil, f, true, cleanup, false
 	}
-	return jr.toRequestData(), f, true, true
+	return jr.toRequestData(), f, true, cleanup, true
 }
 
 // ---- response writers (match the original xerror/xsuccess/xdevice/xlogin) ----
@@ -288,7 +401,10 @@ func marshalJSON(v any) string {
 	// v2: no Encoder type in this package (it lives in jsontext) and
 	// Marshal adds no trailing newline, so no TrimSuffix needed.
 	// EscapeForHTML(false) preserves the v1 SetEscapeHTML(false) behaviour.
-	b, _ := json.Marshal(v, jsontext.EscapeForHTML(false))
+	b, err := json.Marshal(v, jsontext.EscapeForHTML(false))
+	if err != nil {
+		b, _ = json.Marshal(v, jsontext.EscapeForHTML(false), jsontext.AllowInvalidUTF8(true))
+	}
 	return string(b)
 }
 
@@ -303,17 +419,26 @@ func xmlDoc(inner string) string {
 }
 
 func writeError(w http.ResponseWriter, f format, msg string) {
+	writeErrorStatus(w, http.StatusOK, f, msg)
+}
+
+func writeErrorStatus(w http.ResponseWriter, status int, f format, msg string) {
 	w.Header().Set("X-Error", msg)
+	var body []byte
 	switch f {
 	case formatJSON:
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(marshalJSON(map[string]string{"error": msg})))
+		body = []byte(marshalJSON(map[string]string{"error": msg}))
 	case formatXML:
 		w.Header().Set("Content-Type", "application/rss+xml")
-		_, _ = w.Write([]byte(xmlDoc(`<synccit><error>` + xmlEscape(msg) + `</error></synccit>`)))
+		body = []byte(xmlDoc(`<synccit><error>` + xmlEscape(msg) + `</error></synccit>`))
 	default:
-		_, _ = w.Write([]byte("error: " + msg))
+		body = []byte("error: " + msg)
 	}
+	if status != http.StatusOK {
+		w.WriteHeader(status)
+	}
+	_, _ = w.Write(body)
 }
 
 func writeSuccess(w http.ResponseWriter, f format, msg string) {
@@ -377,16 +502,93 @@ func remoteIP(r *http.Request) string {
 	return host
 }
 
-// verifyPassword checks a password against a user row and, on a successful
-// match against a legacy PBKDF2 hash, transparently rehashes to argon2id.
-func (s *Server) verifyPassword(u *store.User, password string) bool {
-	ok, legacy := auth.VerifyPassword(password, u.PasswordHash)
-	if ok && legacy {
-		if h, err := auth.HashPassword(password); err == nil {
-			_ = s.store.UpdatePasswordHash(u.ID, h)
-		}
+func (s *Server) acquirePWSem(ctx context.Context) bool {
+	if s.pwSem == nil {
+		return true
 	}
-	return ok
+	select {
+	case s.pwSem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (s *Server) releasePWSem() {
+	if s.pwSem != nil {
+		<-s.pwSem
+	}
+}
+
+func hashRateLimitUser(username string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(username)))
+	return hex.EncodeToString(sum[:16])
+}
+
+func (s *Server) authChecks(r *http.Request, username string) [2]rateCheck {
+	ip := remoteIP(r)
+	return [2]rateCheck{
+		{key: "ipuser:" + ip + "\x00" + hashRateLimitUser(username), limit: defaultAuthIPUserLimit},
+		{key: "ip:" + ip, limit: defaultAuthIPLimit},
+	}
+}
+
+func (s *Server) authRateLimited(r *http.Request, username string) (bool, time.Duration) {
+	if s.authLimiter == nil {
+		return false, 0
+	}
+	checks := s.authChecks(r, username)
+	return s.authLimiter.peekLimited(checks[:]...)
+}
+
+func (s *Server) reserveAuthAttempt(r *http.Request, username string) (refund func(), ok bool, retryAfter time.Duration) {
+	if s.authLimiter == nil {
+		return func() {}, true, 0
+	}
+	checks := s.authChecks(r, username)
+	return s.authLimiter.reserve(checks[:]...)
+}
+
+func writeTooManyRequests(w http.ResponseWriter, f format, retryAfter time.Duration) {
+	secs := max(1, int(math.Ceil(retryAfter.Seconds())))
+	w.Header().Set("Retry-After", strconv.Itoa(secs))
+	writeErrorStatus(w, http.StatusTooManyRequests, f, "too many requests")
+}
+
+// verifyPasswordRateLimited acquires pwSem before atomically reserving a
+// rate-limit slot, so bursts of valid concurrent logins (capped at pwSem
+// concurrency) never trigger spurious 429s, while wrong-password bursts are
+// still strictly capped at the rate limit. On a successful legacy PBKDF2 match,
+// the row is transparently rehashed to argon2id.
+func (s *Server) verifyPasswordRateLimited(r *http.Request, u *store.User, username, password string) (matched, limited bool, retryAfter time.Duration, canceled bool) {
+	if !s.acquirePWSem(r.Context()) {
+		return false, false, 0, true
+	}
+	defer s.releasePWSem()
+
+	refund, ok, retry := s.reserveAuthAttempt(r, username)
+	if !ok {
+		return false, true, retry, false
+	}
+	okMatch, legacy := auth.VerifyPassword(password, u.PasswordHash)
+	if okMatch {
+		refund()
+		if legacy {
+			if h, err := auth.HashPassword(password); err == nil {
+				_ = s.store.UpdatePasswordHash(u.ID, h)
+			}
+		}
+		return true, false, 0, false
+	}
+	return false, false, 0, false
+}
+
+func (s *Server) hashPassword(ctx context.Context, password string) (string, error) {
+	if !s.acquirePWSem(ctx) {
+		return "", ctx.Err()
+	}
+	defer s.releasePWSem()
+	return auth.HashPassword(password)
 }
 
 // createAccount implements the shared create mode of both APIs, including
@@ -400,8 +602,24 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request, req *requ
 		writeError(w, f, msg)
 		return
 	}
-	hash, err := auth.HashPassword(req.Password)
+	refundReg := func() {}
+	if s.authLimiter != nil {
+		regKey := "reg:" + remoteIP(r)
+		var ok bool
+		var retryAfter time.Duration
+		refundReg, ok, retryAfter = s.authLimiter.reserve(rateCheck{key: regKey, limit: defaultRegIPLimit})
+		if !ok {
+			writeTooManyRequests(w, f, retryAfter)
+			return
+		}
+	}
+	hash, err := s.hashPassword(r.Context(), req.Password)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			refundReg()
+			writeErrorStatus(w, http.StatusServiceUnavailable, f, "request canceled")
+			return
+		}
 		writeError(w, f, "database error")
 		return
 	}
@@ -417,14 +635,23 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request, req *requ
 	writeSuccess(w, f, "account created")
 }
 
-// addAuthCode generates and stores a device auth code for a user.
+// addAuthCode generates and stores a device auth code for a user, retrying on
+// unique-key collisions.
 func (s *Server) addAuthCode(userID int64, username, device, dev string) (string, error) {
-	code, err := auth.GenerateAuthCode()
-	if err != nil {
-		return "", err
+	var lastErr error
+	for range maxAuthCodeRetries {
+		code, err := auth.GenerateAuthCode()
+		if err != nil {
+			return "", err
+		}
+		err = s.store.InsertAuthCode(userID, username, code, device, nowUnix(), dev)
+		if err == nil {
+			return code, nil
+		}
+		if !store.IsUniqueViolation(err) {
+			return "", err
+		}
+		lastErr = err
 	}
-	if err := s.store.InsertAuthCode(userID, username, code, device, nowUnix(), dev); err != nil {
-		return "", err
-	}
-	return code, nil
+	return "", lastErr
 }

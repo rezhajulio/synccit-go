@@ -38,6 +38,7 @@ with synccit support), set:
 ### Docker
 
 ```sh
+mkdir -p ./data && chown 1000:1000 ./data   # Linux only (not needed on macOS / Docker Desktop)
 docker compose up -d --build
 ./synccit user add james   # or: docker compose exec synccit synccit user add james
 ```
@@ -61,9 +62,9 @@ The CLI subcommands read `SYNCCIT_DB` for the database path.
 
 ```
 synccit serve [--db <path>] [--addr <addr>] [--allow-registration]
-synccit user add <username> [--email <email>] [--password <pw>]
+synccit user add <username> [--email <email>] [--password <pw> | --password-stdin]
 synccit user list
-synccit user passwd <username> [--password <pw>]
+synccit user passwd <username> [--password <pw> | --password-stdin]
 synccit user delete <username>          # also deletes devices, links, logins
 synccit device add <username> "<device name>"
 synccit device list <username>
@@ -71,8 +72,11 @@ synccit device revoke <username> <code>
 synccit help
 ```
 
-Without `--password`, `user add` / `user passwd` prompt (hidden input on a
-terminal, with confirmation). Account validation matches the original:
+Without `--password` or `--password-stdin`, `user add` / `user passwd` prompt
+(hidden input on a terminal, with confirmation); `--password-stdin` reads one
+password line from stdin without prompting (mutually exclusive with
+`--password`). `user passwd` also revokes active account login tokens while
+preserving existing device auth codes. Account validation matches the original:
 username ≥ 3 chars of `[a-zA-Z0-9_]`, password ≥ 6 chars, email optional but
 must contain exactly one `@` when given.
 
