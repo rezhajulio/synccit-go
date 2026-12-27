@@ -4,6 +4,7 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -372,16 +373,49 @@ func TestLoginTokenHashingLegacyAndRevocation(t *testing.T) {
 		t.Fatalf("FindLoginUser(wrong) err = %v, want ErrNotFound", err)
 	}
 
-	// Pre-existing legacy plaintext row still verifies seamlessly.
+	// Pass-the-hash regression: presenting the stored sha256:... hash directly
+	// must be rejected.
+	if _, err := st.FindLoginUser("alice", stored); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("FindLoginUser(storedHash) err = %v, want ErrNotFound", err)
+	}
+	// Empty token must be rejected immediately.
+	if _, err := st.FindLoginUser("alice", ""); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("FindLoginUser(empty) err = %v, want ErrNotFound", err)
+	}
+
+	// Pre-existing legacy plaintext row still verifies seamlessly AND is
+	// transparently upgraded in place to sha256:... on first successful lookup.
 	const legacyToken = "legacy-plaintext-token"
-	if _, err := st.DB.Exec(
+	res, err := st.DB.Exec(
 		`INSERT INTO logincodes (userid, authhash, lastlogin, created) VALUES (?, ?, ?, ?)`,
-		uid1, legacyToken, 900, 900); err != nil {
+		uid1, legacyToken, 900, 900)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyID, err := res.LastInsertId()
+	if err != nil {
 		t.Fatal(err)
 	}
 	gotUID, err = st.FindLoginUser("alice", legacyToken)
 	if err != nil || gotUID != uid1 {
 		t.Fatalf("FindLoginUser(legacy) = (%d, %v), want %d", gotUID, err, uid1)
+	}
+	var upgraded string
+	if err := st.DB.QueryRow(`SELECT authhash FROM logincodes WHERE id = ?`, legacyID).Scan(&upgraded); err != nil {
+		t.Fatal(err)
+	}
+	wantUpgraded := hashLoginToken(legacyToken)
+	if upgraded != wantUpgraded {
+		t.Fatalf("legacy row after lookup = %q, want upgraded %q", upgraded, wantUpgraded)
+	}
+	// Subsequent lookup with the raw legacy token still works (via hashed match),
+	// while presenting the upgraded sha256:... hash directly is rejected.
+	gotUID, err = st.FindLoginUser("alice", legacyToken)
+	if err != nil || gotUID != uid1 {
+		t.Fatalf("FindLoginUser(legacy second call) = (%d, %v), want %d", gotUID, err, uid1)
+	}
+	if _, err := st.FindLoginUser("alice", upgraded); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("FindLoginUser(upgradedHash) err = %v, want ErrNotFound", err)
 	}
 
 	// Insert token for bob to ensure revocation only affects the target user.
@@ -401,5 +435,332 @@ func TestLoginTokenHashingLegacyAndRevocation(t *testing.T) {
 	}
 	if gotUID, err := st.FindLoginUser("bob", "bob-token"); err != nil || gotUID != uid2 {
 		t.Fatalf("bob's token was unexpectedly affected: (%d, %v)", gotUID, err)
+	}
+}
+
+func TestFindLoginUserPassTheHashAndEmptyToken(t *testing.T) {
+	st := openTestStore(t)
+	uid, err := st.CreateUser("james", "hash", "", 100, "test", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertLoginCode(uid, "real-token", 1000); err != nil {
+		t.Fatal(err)
+	}
+	var storedHash string
+	if err := st.DB.QueryRow(`SELECT authhash FROM logincodes WHERE userid = ?`, uid).Scan(&storedHash); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(storedHash, "sha256:") {
+		t.Fatalf("expected sha256:-prefixed stored hash, got %q", storedHash)
+	}
+	if _, err := st.FindLoginUser("james", storedHash); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("pass-the-hash accepted storedHash %q: err = %v, want ErrNotFound", storedHash, err)
+	}
+
+	// Even if a degenerate empty authhash row exists, empty token must never match.
+	if _, err := st.DB.Exec(`INSERT INTO logincodes (userid, authhash, lastlogin, created) VALUES (?, '', 1000, 1000)`, uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.FindLoginUser("james", ""); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("empty token accepted: err = %v, want ErrNotFound", err)
+	}
+}
+
+// legacySchemaStatements reproduces main's original CREATE TABLE / CREATE INDEX
+// DDL before COLLATE NOCASE and idx_authcodes_userid_authhash were introduced.
+var legacySchemaStatements = []string{
+	`CREATE TABLE IF NOT EXISTS user (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		username TEXT UNIQUE NOT NULL,
+		password_hash TEXT NOT NULL,
+		email TEXT,
+		lastlogin INTEGER DEFAULT 0,
+		lastactivity INTEGER DEFAULT 0,
+		lastip TEXT,
+		loginattempts INTEGER DEFAULT 0,
+		created INTEGER NOT NULL DEFAULT 0,
+		createdby TEXT,
+		resethash TEXT,
+		canreset INTEGER DEFAULT 0
+	)`,
+	`CREATE TABLE IF NOT EXISTS authcodes (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		userid INTEGER NOT NULL,
+		username TEXT NOT NULL,
+		authhash TEXT NOT NULL,
+		description TEXT NOT NULL,
+		lastused INTEGER DEFAULT 0,
+		created INTEGER DEFAULT 0,
+		createdby TEXT
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_authcodes_authhash ON authcodes(authhash)`,
+	`CREATE INDEX IF NOT EXISTS idx_authcodes_userid ON authcodes(userid)`,
+	`CREATE TABLE IF NOT EXISTS links (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		linkid TEXT NOT NULL,
+		userid INTEGER NOT NULL,
+		lastvisit INTEGER NOT NULL DEFAULT 0,
+		lastcommenttime INTEGER NOT NULL DEFAULT 0,
+		lastcommentcount INTEGER NOT NULL DEFAULT 0,
+		firstvisit INTEGER NOT NULL DEFAULT 0,
+		lastcall TEXT NOT NULL DEFAULT '',
+		developers TEXT NOT NULL DEFAULT '',
+		UNIQUE(linkid, userid)
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_links_userid ON links(userid)`,
+	`CREATE INDEX IF NOT EXISTS idx_links_userid_lastvisit ON links(userid, lastvisit)`,
+	`CREATE INDEX IF NOT EXISTS idx_links_userid_lastcommenttime ON links(userid, lastcommenttime)`,
+	`CREATE TABLE IF NOT EXISTS logincodes (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		userid INTEGER NOT NULL,
+		authhash TEXT NOT NULL,
+		lastlogin INTEGER NOT NULL DEFAULT 0,
+		created INTEGER NOT NULL DEFAULT 0
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_logincodes_authhash ON logincodes(authhash)`,
+	`CREATE TABLE IF NOT EXISTS faq (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		question TEXT NOT NULL,
+		answer TEXT NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS apps (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		name TEXT UNIQUE NOT NULL,
+		description TEXT,
+		link TEXT NOT NULL,
+		platform TEXT NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_apps_platform ON apps(platform)`,
+}
+
+func createLegacyDB(t *testing.T, seed func(db *sql.DB)) string {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range legacySchemaStatements {
+		if _, err := db.Exec(stmt); err != nil {
+			db.Close()
+			t.Fatalf("legacy schema %q: %v", stmt, err)
+		}
+	}
+	if seed != nil {
+		seed(db)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return dbPath
+}
+
+func TestUpgradeLegacyDBDuplicateAuthCodes(t *testing.T) {
+	var aliceID, bobID, earliestID int64
+	dbPath := createLegacyDB(t, func(db *sql.DB) {
+		res, err := db.Exec(`INSERT INTO user (username, password_hash, created) VALUES ('alice', 'hash1', 100)`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		aliceID, _ = res.LastInsertId()
+		res, err = db.Exec(`INSERT INTO user (username, password_hash, created) VALUES ('bob', 'hash2', 100)`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bobID, _ = res.LastInsertId()
+
+		res, err = db.Exec(`INSERT INTO authcodes (userid, username, authhash, description, created) VALUES (?, 'alice', 'dup123', 'earliest', 100)`, aliceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		earliestID, _ = res.LastInsertId()
+		if _, err := db.Exec(`INSERT INTO authcodes (userid, username, authhash, description, created) VALUES (?, 'alice', 'dup123', 'duplicate-2', 200)`, aliceID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO authcodes (userid, username, authhash, description, created) VALUES (?, 'alice', 'dup123', 'duplicate-3', 300)`, aliceID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO authcodes (userid, username, authhash, description, created) VALUES (?, 'alice', 'other1', 'other-device', 150)`, aliceID); err != nil {
+			t.Fatal(err)
+		}
+		// Same code belonging to a different user must not be deduplicated.
+		if _, err := db.Exec(`INSERT INTO authcodes (userid, username, authhash, description, created) VALUES (?, 'bob', 'dup123', 'bob-phone', 120)`, bobID); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open(legacy DB with duplicate authcodes) failed: %v", err)
+	}
+	defer st.Close()
+
+	aliceCodes, err := st.ListAuthCodesByUsername("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(aliceCodes) != 2 {
+		t.Fatalf("alice has %d authcodes after dedupe, want 2", len(aliceCodes))
+	}
+	if aliceCodes[0].ID != earliestID || aliceCodes[0].AuthHash != "dup123" || aliceCodes[0].Description != "earliest" {
+		t.Fatalf("expected earliest dup123 row (id=%d, desc=earliest) kept, got %+v", earliestID, aliceCodes[0])
+	}
+	if aliceCodes[1].AuthHash != "other1" {
+		t.Fatalf("expected other1 kept, got %+v", aliceCodes[1])
+	}
+
+	bobCodes, err := st.ListAuthCodesByUsername("bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bobCodes) != 1 || bobCodes[0].AuthHash != "dup123" {
+		t.Fatalf("bob's authcode unexpectedly changed: %+v", bobCodes)
+	}
+
+	// Unique constraint must now be enforced.
+	if err := st.InsertAuthCode(aliceID, "alice", "dup123", "new-dup", 400, "test"); !IsUniqueViolation(err) {
+		t.Fatalf("duplicate InsertAuthCode after upgrade err = %v, want unique violation", err)
+	}
+
+	// Reopening the upgraded DB must remain idempotent.
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopening upgraded DB failed: %v", err)
+	}
+	st2.Close()
+}
+
+func TestUpgradeLegacyDBCaseInsensitiveUsers(t *testing.T) {
+	dbPath := createLegacyDB(t, func(db *sql.DB) {
+		if _, err := db.Exec(`INSERT INTO user (username, password_hash, created) VALUES ('admin', 'hash', 100)`); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open(legacy DB without duplicates) failed: %v", err)
+	}
+	defer st.Close()
+
+	// Verify idx_user_username_nocase was created.
+	exists, err := indexExists(st.DB, "idx_user_username_nocase")
+	if err != nil || !exists {
+		t.Fatalf("indexExists(idx_user_username_nocase) = (%v, %v), want (true, nil)", exists, err)
+	}
+
+	// Case-variant duplicate creates must now be rejected.
+	for _, variant := range []string{"Admin", "ADMIN", "aDmIn"} {
+		if _, err := st.CreateUser(variant, "hash2", "", 200, "test", ""); !IsUniqueViolation(err) {
+			t.Fatalf("CreateUser(%q) after upgrade err = %v, want unique violation", variant, err)
+		}
+	}
+
+	// Case-insensitive lookup finds the existing user.
+	u, err := st.GetUserByUsername("ADMIN")
+	if err != nil || u.Username != "admin" {
+		t.Fatalf("GetUserByUsername(ADMIN) = (%+v, %v), want admin", u, err)
+	}
+}
+
+func TestUpgradeLegacyDBCaseVariantUserCollision(t *testing.T) {
+	dbPath := createLegacyDB(t, func(db *sql.DB) {
+		if _, err := db.Exec(`INSERT INTO user (username, password_hash, created) VALUES ('james', 'hash1', 100)`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO user (username, password_hash, created) VALUES ('James', 'hash2', 101)`); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	st, err := Open(dbPath)
+	if err == nil {
+		st.Close()
+		t.Fatalf("Open(legacy DB with case-variant duplicate users) succeeded, want error")
+	}
+	if !strings.Contains(err.Error(), "james") {
+		t.Fatalf("expected error to name colliding username 'james', got: %v", err)
+	}
+
+	// Verify neither user was deleted.
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	var count int
+	if err := raw.QueryRow(`SELECT COUNT(*) FROM user`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Fatalf("expected both colliding users to remain untouched, got count=%d", count)
+	}
+}
+
+func TestUpdatePasswordAndRevokeLogins(t *testing.T) {
+	st := openTestStore(t)
+	aliceID, err := st.CreateUser("alice", "old-hash", "", 100, "test", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobID, err := st.CreateUser("bob", "bob-hash", "", 100, "test", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.InsertLoginCode(aliceID, "alice-tok-1", 1000); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertLoginCode(aliceID, "alice-tok-2", 1001); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertLoginCode(bobID, "bob-tok-1", 1002); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertAuthCode(aliceID, "alice", "devcode1", "phone", 1000, "test"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.UpdatePasswordAndRevokeLogins(aliceID, "new-argon2-hash"); err != nil {
+		t.Fatalf("UpdatePasswordAndRevokeLogins failed: %v", err)
+	}
+
+	// Password hash updated for alice.
+	alice, err := st.GetUserByID(aliceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if alice.PasswordHash != "new-argon2-hash" {
+		t.Fatalf("alice PasswordHash = %q, want %q", alice.PasswordHash, "new-argon2-hash")
+	}
+
+	// All of alice's logincodes revoked.
+	if _, err := st.FindLoginUser("alice", "alice-tok-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("alice-tok-1 still valid after UpdatePasswordAndRevokeLogins: %v", err)
+	}
+	if _, err := st.FindLoginUser("alice", "alice-tok-2"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("alice-tok-2 still valid after UpdatePasswordAndRevokeLogins: %v", err)
+	}
+
+	// Device authcodes preserved.
+	ac, err := st.FindAuthCode("alice", "devcode1")
+	if err != nil || ac.UserID != aliceID {
+		t.Fatalf("alice authcode was not preserved: (%+v, %v)", ac, err)
+	}
+
+	// Bob is completely unaffected.
+	bob, err := st.GetUserByID(bobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bob.PasswordHash != "bob-hash" {
+		t.Fatalf("bob PasswordHash changed to %q", bob.PasswordHash)
+	}
+	if gotUID, err := st.FindLoginUser("bob", "bob-tok-1"); err != nil || gotUID != bobID {
+		t.Fatalf("bob login token affected: (%d, %v)", gotUID, err)
 	}
 }

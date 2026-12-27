@@ -29,8 +29,13 @@ const (
 	argonThreads      = 2
 	argonSaltLen      = 16
 	argonKeyLen       = 32
-	maxArgonMemoryKiB = 1024 * 1024 // 1 GiB
-	maxArgonTime      = 100
+	maxArgonMemoryKiB = 262144 // 256 MiB
+	maxArgonTime      = 10
+	maxArgonThreads   = 16
+	minArgonSaltLen   = 8
+	maxArgonSaltLen   = 64
+	minArgonKeyLen    = 16
+	maxArgonKeyLen    = 64
 )
 
 // Legacy PBKDF2 parameters, matching the original pbkdf2.php:
@@ -39,7 +44,8 @@ const (
 	legacyPrefix        = "pbkdf2-sha512"
 	legacyIterations    = 10000
 	legacyKeyLen        = 64
-	maxLegacyIterations = 10_000_000
+	maxLegacyIterations = 1_000_000
+	maxLegacySaltLen    = 512
 )
 
 // HashPassword returns a PHC-encoded argon2id hash of password using standard
@@ -97,15 +103,18 @@ func verifyArgon2id(password, stored string) bool {
 	if fmt.Sprintf("m=%d,t=%d,p=%d", mem, t, threads) != parts[3] {
 		return false
 	}
-	if mem == 0 || mem > maxArgonMemoryKiB || t == 0 || t > maxArgonTime || threads == 0 {
+	if mem == 0 || mem > maxArgonMemoryKiB || t == 0 || t > maxArgonTime || threads == 0 || threads > maxArgonThreads {
+		return false
+	}
+	if len(parts[4]) > base64.StdEncoding.EncodedLen(maxArgonSaltLen) || len(parts[5]) > base64.StdEncoding.EncodedLen(maxArgonKeyLen) {
 		return false
 	}
 	salt, err := decodeBase64Flex(parts[4])
-	if err != nil || len(salt) == 0 {
+	if err != nil || len(salt) < minArgonSaltLen || len(salt) > maxArgonSaltLen {
 		return false
 	}
 	want, err := decodeBase64Flex(parts[5])
-	if err != nil || len(want) == 0 {
+	if err != nil || len(want) < minArgonKeyLen || len(want) > maxArgonKeyLen {
 		return false
 	}
 	got := argon2.IDKey([]byte(password), salt, t, mem, threads, uint32(len(want)))
@@ -143,14 +152,17 @@ func verifyLegacyPBKDF2Parts(password, iterStr, saltStr, hashB64 string) bool {
 	if err != nil || iter <= 0 || iter > maxLegacyIterations {
 		return false
 	}
-	if saltStr == "" {
+	if len(saltStr) == 0 || len(saltStr) > maxLegacySaltLen {
+		return false
+	}
+	if len(hashB64) > base64.StdEncoding.EncodedLen(legacyKeyLen) {
 		return false
 	}
 	want, err := base64.StdEncoding.DecodeString(hashB64)
-	if err != nil || len(want) == 0 {
+	if err != nil || len(want) != legacyKeyLen {
 		return false
 	}
-	got := pbkdf2.Key([]byte(password), []byte(saltStr), iter, len(want), sha512.New)
+	got := pbkdf2.Key([]byte(password), []byte(saltStr), iter, legacyKeyLen, sha512.New)
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 

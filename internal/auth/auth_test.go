@@ -4,12 +4,14 @@
 package auth
 
 import (
+	"crypto/sha512"
 	"encoding/base64"
 	"fmt"
 	"strings"
 	"testing"
 
 	"golang.org/x/crypto/argon2"
+	"golang.org/x/crypto/pbkdf2"
 )
 
 // Legacy test vector, generated with the exact original algorithm semantics
@@ -48,22 +50,49 @@ func TestLegacySha512PrefixVerify(t *testing.T) {
 	if ok, legacy := VerifyPassword("wrong password", legacySha512); ok || !legacy {
 		t.Fatalf("sha512: wrong password: ok=%v legacy=%v, want false, true", ok, legacy)
 	}
+
+	// Build otherwise-valid hashes with disallowed key/salt lengths to prove
+	// the bounds themselves reject them (not a key mismatch).
+	shortLegacyHash := base64.StdEncoding.EncodeToString(
+		pbkdf2.Key([]byte(legacyPassword), []byte(legacySaltB64), legacyIterations, 16, sha512.New),
+	)
+	longLegacyHash := base64.StdEncoding.EncodeToString(
+		pbkdf2.Key([]byte(legacyPassword), []byte(legacySaltB64), legacyIterations, 128, sha512.New),
+	)
+	tooLongSalt := strings.Repeat("a", maxLegacySaltLen+1)
+	tooLongSaltStored := LegacyHash(legacyPassword, tooLongSalt)
+	tooLongSaltKey := strings.Split(tooLongSaltStored, "$")[3]
+
 	malformed := []string{
 		"sha512:10000:onlythree",
 		"sha512:0:" + legacySaltB64 + ":" + legacyHashB64,
 		"sha512:-1:" + legacySaltB64 + ":" + legacyHashB64,
+		"sha512:1000001:" + legacySaltB64 + ":" + legacyHashB64,
 		"sha512:10000001:" + legacySaltB64 + ":" + legacyHashB64,
 		"sha512:10000::" + legacyHashB64,
 		"sha512:10000:" + legacySaltB64 + ":",
+		"sha512:10000:" + legacySaltB64 + ":" + shortLegacyHash,
+		"sha512:10000:" + legacySaltB64 + ":" + longLegacyHash,
+		"sha512:10000:" + tooLongSalt + ":" + tooLongSaltKey,
+		"pbkdf2-sha512$1000001$" + legacySaltB64 + "$" + legacyHashB64,
 		"pbkdf2-sha512$10000001$" + legacySaltB64 + "$" + legacyHashB64,
 		"pbkdf2-sha512$0$" + legacySaltB64 + "$" + legacyHashB64,
 		"pbkdf2-sha512$10000$$" + legacyHashB64,
+		"pbkdf2-sha512$10000$" + legacySaltB64 + "$" + shortLegacyHash,
+		"pbkdf2-sha512$10000$" + legacySaltB64 + "$" + longLegacyHash,
+		tooLongSaltStored,
 	}
 	for _, s := range malformed {
 		ok, legacy := VerifyPassword(legacyPassword, s)
 		if ok || !legacy {
 			t.Errorf("VerifyPassword(%q) = (ok=%v, legacy=%v), want (false, true)", s, ok, legacy)
 		}
+	}
+
+	// Verify max allowed legacy salt length still succeeds.
+	maxSaltStored := LegacyHash(legacyPassword, strings.Repeat("a", maxLegacySaltLen))
+	if ok, legacy := VerifyPassword(legacyPassword, maxSaltStored); !ok || !legacy {
+		t.Errorf("VerifyPassword(maxLegacySaltLen) = (ok=%v, legacy=%v), want (true, true)", ok, legacy)
 	}
 }
 
@@ -122,8 +151,21 @@ func TestArgon2idBackwardsCompatPaddedBase64(t *testing.T) {
 }
 
 func TestArgon2idMalformedNoPanic(t *testing.T) {
-	validSalt := base64.RawStdEncoding.EncodeToString([]byte("0123456789abcdef"))
+	validSaltRaw := []byte("0123456789abcdef")
+	validSalt := base64.RawStdEncoding.EncodeToString(validSaltRaw)
 	validHash := base64.RawStdEncoding.EncodeToString(make([]byte, 32))
+
+	makeArgonHash := func(mem, time uint32, threads uint8, saltLen int, keyLen uint32) string {
+		salt := make([]byte, saltLen)
+		for i := range salt {
+			salt[i] = byte(i + 1)
+		}
+		key := argon2.IDKey([]byte("password"), salt, time, mem, threads, keyLen)
+		return fmt.Sprintf("$argon2id$v=19$m=%d,t=%d,p=%d$%s$%s",
+			mem, time, threads,
+			base64.RawStdEncoding.EncodeToString(salt),
+			base64.RawStdEncoding.EncodeToString(key))
+	}
 
 	cases := []struct {
 		name   string
@@ -132,8 +174,13 @@ func TestArgon2idMalformedNoPanic(t *testing.T) {
 		{"t=0", fmt.Sprintf("$argon2id$v=19$m=8192,t=0,p=1$%s$%s", validSalt, validHash)},
 		{"p=0", fmt.Sprintf("$argon2id$v=19$m=8192,t=1,p=0$%s$%s", validSalt, validHash)},
 		{"m=0", fmt.Sprintf("$argon2id$v=19$m=0,t=1,p=1$%s$%s", validSalt, validHash)},
-		{"m too large", fmt.Sprintf("$argon2id$v=19$m=1048577,t=1,p=1$%s$%s", validSalt, validHash)},
-		{"t too large", fmt.Sprintf("$argon2id$v=19$m=8192,t=101,p=1$%s$%s", validSalt, validHash)},
+		{"m too large (>256 MiB)", fmt.Sprintf("$argon2id$v=19$m=%d,t=1,p=1$%s$%s", maxArgonMemoryKiB+1, validSalt, validHash)},
+		{"t too large (>10)", makeArgonHash(64, maxArgonTime+1, 1, 16, 32)},
+		{"p too large (>16)", makeArgonHash(1024, 1, maxArgonThreads+1, 16, 32)},
+		{"salt too short (<8)", makeArgonHash(1024, 1, 1, minArgonSaltLen-1, 32)},
+		{"salt too long (>64)", makeArgonHash(1024, 1, 1, maxArgonSaltLen+1, 32)},
+		{"hash too short (<16)", makeArgonHash(1024, 1, 1, 16, minArgonKeyLen-1)},
+		{"hash too long (>64)", makeArgonHash(1024, 1, 1, 16, maxArgonKeyLen+1)},
 		{"wrong version v=18", fmt.Sprintf("$argon2id$v=18$m=8192,t=1,p=1$%s$%s", validSalt, validHash)},
 		{"version trailing garbage", fmt.Sprintf("$argon2id$v=19x$m=8192,t=1,p=1$%s$%s", validSalt, validHash)},
 		{"params trailing garbage", fmt.Sprintf("$argon2id$v=19$m=8192,t=1,p=1extra$%s$%s", validSalt, validHash)},
@@ -159,6 +206,24 @@ func TestArgon2idMalformedNoPanic(t *testing.T) {
 			}
 			if verifyArgon2id("password", tc.stored) {
 				t.Fatalf("verifyArgon2id(%q) = true, want false", tc.stored)
+			}
+		})
+	}
+
+	// Verify inclusive boundary values for threads, salt length, and key length succeed.
+	boundaryValid := []struct {
+		name   string
+		stored string
+	}{
+		{"min salt and key", makeArgonHash(1024, 1, 1, minArgonSaltLen, minArgonKeyLen)},
+		{"max salt and key", makeArgonHash(1024, 1, 1, maxArgonSaltLen, maxArgonKeyLen)},
+		{"max threads", makeArgonHash(1024, 1, maxArgonThreads, 16, 32)},
+		{"max time", makeArgonHash(64, maxArgonTime, 1, 16, 32)},
+	}
+	for _, tc := range boundaryValid {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			if ok, legacy := VerifyPassword("password", tc.stored); !ok || legacy {
+				t.Fatalf("VerifyPassword(%s) = (ok=%v, legacy=%v), want (true, false)", tc.name, ok, legacy)
 			}
 		})
 	}

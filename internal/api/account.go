@@ -21,7 +21,8 @@ func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-API", "1")
 	w.Header().Set("X-Revision", "1")
 
-	req, f, hasData, ok := parseDataRequest(w, r)
+	req, f, hasData, cleanup, ok := parseDataRequest(w, r)
+	defer cleanup()
 	if !ok {
 		return
 	}
@@ -53,7 +54,7 @@ func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
 	switch req.Mode {
 	case "delete":
 		if len(req.Devices) > maxDevicesPerRequest {
-			writeError(w, f, "too many devices")
+			writeErrorStatus(w, http.StatusRequestEntityTooLarge, f, "too many devices")
 			return
 		}
 		for _, code := range req.Devices {
@@ -97,12 +98,13 @@ func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
 // accountLogin implements mode=login: verify username+password and mint a
 // login token stored in logincodes.
 func (s *Server) accountLogin(w http.ResponseWriter, r *http.Request, req *requestData, f format) {
-	if !s.allowAuthAttempt(r, req.Username) {
-		writeErrorStatus(w, http.StatusTooManyRequests, f, "too many requests")
+	if limited, retryAfter := s.authRateLimited(r, req.Username); limited {
+		writeTooManyRequests(w, f, retryAfter)
 		return
 	}
 	u, err := s.store.GetUserByUsername(req.Username)
 	if errors.Is(err, store.ErrNotFound) {
+		s.recordAuthFailure(r, req.Username)
 		writeError(w, f, "user not found")
 		return
 	}
@@ -116,6 +118,7 @@ func (s *Server) accountLogin(w http.ResponseWriter, r *http.Request, req *reque
 		return
 	}
 	if !matched {
+		s.recordAuthFailure(r, req.Username)
 		writeError(w, f, "username or password incorrect")
 		return
 	}
@@ -226,7 +229,9 @@ type appJSON struct {
 // handleApps implements apps.php: JSON only, optional platform filter taken
 // from the `data` POST field.
 func (s *Server) handleApps(w http.ResponseWriter, r *http.Request) {
-	if err := parseFormRequest(w, r); err != nil {
+	cleanup, err := parseFormRequest(w, r)
+	defer cleanup()
+	if err != nil {
 		writeFormParseError(w, formatJSON, err)
 		return
 	}

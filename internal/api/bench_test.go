@@ -68,7 +68,8 @@ func BenchmarkParseUpdateRequest(b *testing.B) {
 		req := httptest.NewRequest(http.MethodPost, "/api.php", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		_ = req.ParseForm()
-		rd, _, _, ok := parseDataRequest(httptest.NewRecorder(), req)
+		rd, _, _, cleanup, ok := parseDataRequest(httptest.NewRecorder(), req)
+		cleanup()
 		benchSinkData = rd
 		benchSinkBool = ok
 	}

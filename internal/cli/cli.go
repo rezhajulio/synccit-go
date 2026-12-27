@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -70,7 +71,7 @@ func Run(args []string, in io.Reader, out, errOut io.Writer) int {
 		fmt.Fprint(out, usageText)
 		return 0
 	default:
-		if strings.HasPrefix(args[0], "-") {
+		if strings.HasPrefix(args[0], "-") && args[0] != "--" {
 			return runServe(args, out, errOut)
 		}
 		fmt.Fprintf(errOut, "unknown command: %s\n\n%s", args[0], usageText)
@@ -81,6 +82,12 @@ func Run(args []string, in io.Reader, out, errOut io.Writer) int {
 // ---- serve ----
 
 func runServe(args []string, out, errOut io.Writer) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runServeWithContext(ctx, args, out, errOut)
+}
+
+func runServeWithContext(ctx context.Context, args []string, out, errOut io.Writer) int {
 	cfg := config.FromEnv()
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(errOut)
@@ -105,6 +112,13 @@ func runServe(args []string, out, errOut io.Writer) int {
 	}
 	defer st.Close()
 
+	ln, err := net.Listen("tcp", cfg.Addr)
+	if err != nil {
+		fmt.Fprintf(errOut, "serve: %v\n", err)
+		return 1
+	}
+	defer ln.Close()
+
 	server := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           api.NewServer(st, cfg.AllowRegistration).Handler(),
@@ -114,14 +128,11 @@ func runServe(args []string, out, errOut io.Writer) int {
 		IdleTimeout:       120 * time.Second,
 	}
 	fmt.Fprintf(errOut, "synccit listening on %s (db %s, registration %s)\n",
-		cfg.Addr, cfg.DBPath, map[bool]string{true: "open", false: "locked (CLI only)"}[cfg.AllowRegistration])
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+		ln.Addr().String(), cfg.DBPath, map[bool]string{true: "open", false: "locked (CLI only)"}[cfg.AllowRegistration])
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- server.ListenAndServe()
+		errCh <- server.Serve(ln)
 	}()
 
 	select {
@@ -132,7 +143,6 @@ func runServe(args []string, out, errOut io.Writer) int {
 		}
 		return 0
 	case <-ctx.Done():
-		stop()
 		fmt.Fprintln(errOut, "shutting down...")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -304,7 +314,7 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 				st.Close()
 			}
 		}()
-		if !set["password"] && !passwordStdin {
+		if !set["password"] {
 			if msg := auth.ValidateAccount(username, "placeholder", email); msg != "" {
 				fmt.Fprintln(errOut, msg)
 				return 1
@@ -424,12 +434,8 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "hash password: %v\n", err)
 			return 1
 		}
-		if err := st.UpdatePasswordHash(u.ID, hash); err != nil {
+		if err := st.UpdatePasswordAndRevokeLogins(u.ID, hash); err != nil {
 			fmt.Fprintf(errOut, "update password: %v\n", err)
-			return 1
-		}
-		if err := st.DeleteLoginCodesByUserID(u.ID); err != nil {
-			fmt.Fprintf(errOut, "revoke login tokens: %v\n", err)
 			return 1
 		}
 		fmt.Fprintf(out, "password updated for %s\n", username)
@@ -516,7 +522,7 @@ func runDevice(args []string, out, errOut io.Writer) int {
 			}
 		}
 		if err != nil {
-			fmt.Fprintf(errOut, "add device: %v\n", err)
+			fmt.Fprintf(errOut, "add device: failed to generate unique auth code after %d attempts\n", maxAuthCodeAttempts)
 			return 1
 		}
 		fmt.Fprintf(out, "auth code for %s (%s): %s\n", username, deviceName, code)

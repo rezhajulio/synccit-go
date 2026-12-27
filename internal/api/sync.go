@@ -25,8 +25,8 @@ func (s *Server) checkAuth(w http.ResponseWriter, r *http.Request, username, aut
 	if ac, err := s.store.FindAuthCode(username, authStr); err == nil {
 		return authIdentity{userID: ac.UserID, device: ac.Description}, true
 	}
-	if !s.allowAuthAttempt(r, username) {
-		writeErrorStatus(w, http.StatusTooManyRequests, f, "too many requests")
+	if limited, retryAfter := s.authRateLimited(r, username); limited {
+		writeTooManyRequests(w, f, retryAfter)
 		return authIdentity{}, false
 	}
 	if u, err := s.store.GetUserByUsername(username); err == nil {
@@ -39,6 +39,7 @@ func (s *Server) checkAuth(w http.ResponseWriter, r *http.Request, username, aut
 			return authIdentity{userID: u.ID, device: "none"}, true
 		}
 	}
+	s.recordAuthFailure(r, username)
 	writeError(w, f, "not authorized")
 	return authIdentity{}, false
 }
@@ -50,12 +51,13 @@ func (s *Server) syncAddAuth(w http.ResponseWriter, r *http.Request, req *reques
 		writeError(w, f, "device name too long")
 		return
 	}
-	if !s.allowAuthAttempt(r, req.Username) {
-		writeErrorStatus(w, http.StatusTooManyRequests, f, "too many requests")
+	if limited, retryAfter := s.authRateLimited(r, req.Username); limited {
+		writeTooManyRequests(w, f, retryAfter)
 		return
 	}
 	u, err := s.store.GetUserByUsername(req.Username)
 	if errors.Is(err, store.ErrNotFound) {
+		s.recordAuthFailure(r, req.Username)
 		writeError(w, f, "user not found")
 		return
 	}
@@ -69,6 +71,7 @@ func (s *Server) syncAddAuth(w http.ResponseWriter, r *http.Request, req *reques
 		return
 	}
 	if !matched {
+		s.recordAuthFailure(r, req.Username)
 		writeError(w, f, "username or password incorrect")
 		return
 	}
@@ -212,7 +215,8 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-API", "1")
 	w.Header().Set("X-Revision", "12")
 
-	req, f, hasData, ok := parseDataRequest(w, r)
+	req, f, hasData, cleanup, ok := parseDataRequest(w, r)
+	defer cleanup()
 	if !ok {
 		return
 	}
@@ -238,7 +242,7 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 	switch req.Mode {
 	case "update":
 		if len(req.Links) > maxLinksPerRequest {
-			writeError(w, f, "too many links")
+			writeErrorStatus(w, http.StatusRequestEntityTooLarge, f, "too many links")
 			return
 		}
 		batch := buildUpdates(req.Links)
@@ -262,7 +266,7 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if len(req.Links) > maxLinksPerRequest {
-			writeError(w, f, "too many links")
+			writeErrorStatus(w, http.StatusRequestEntityTooLarge, f, "too many links")
 			return
 		}
 		ids := make([]string, 0, len(req.Links))
@@ -312,10 +316,12 @@ func (s *Server) handleSyncPlain(w http.ResponseWriter, r *http.Request) {
 
 	if mode == "update" {
 		batch := newUpdateBatch()
+		// Deliberately skip empty "" link IDs here (a fix over PHP's
+		// explode(",", "") phantom-link artifact).
 		if linksVal := r.PostForm.Get("links"); linksVal != "" {
 			rawLinks := splitPlainList(linksVal)
 			if len(rawLinks) > maxLinksPerRequest {
-				writeError(w, formatText, "too many links")
+				writeErrorStatus(w, http.StatusRequestEntityTooLarge, formatText, "too many links")
 				return
 			}
 			for _, id := range rawLinks {
@@ -330,7 +336,7 @@ func (s *Server) handleSyncPlain(w http.ResponseWriter, r *http.Request) {
 			if commentsVal := r.PostForm.Get("comments"); commentsVal != "" {
 				rawComments := splitPlainList(commentsVal)
 				if len(rawComments) > maxLinksPerRequest {
-					writeError(w, formatText, "too many links")
+					writeErrorStatus(w, http.StatusRequestEntityTooLarge, formatText, "too many links")
 					return
 				}
 				for _, c := range rawComments {
@@ -347,7 +353,7 @@ func (s *Server) handleSyncPlain(w http.ResponseWriter, r *http.Request) {
 						continue
 					}
 					if _, exists := batch.byID[id]; !exists && batch.len() >= maxLinksPerRequest {
-						writeError(w, formatText, "too many links")
+						writeErrorStatus(w, http.StatusRequestEntityTooLarge, formatText, "too many links")
 						return
 					}
 					u := batch.getOrCreate(id)
@@ -365,12 +371,12 @@ func (s *Server) handleSyncPlain(w http.ResponseWriter, r *http.Request) {
 
 	linksVal := r.PostForm.Get("links")
 	if linksVal == "" {
-		writeError(w, formatText, "no links requested")
+		writeError(w, formatText, "no links found")
 		return
 	}
 	rawLinks := splitPlainList(linksVal)
 	if len(rawLinks) > maxLinksPerRequest {
-		writeError(w, formatText, "too many links")
+		writeErrorStatus(w, http.StatusRequestEntityTooLarge, formatText, "too many links")
 		return
 	}
 	ids := make([]string, 0, len(rawLinks))
@@ -381,7 +387,7 @@ func (s *Server) handleSyncPlain(w http.ResponseWriter, r *http.Request) {
 		ids = append(ids, id)
 	}
 	if len(ids) == 0 {
-		writeError(w, formatText, "no links requested")
+		writeError(w, formatText, "no links found")
 		return
 	}
 	links, err := s.store.ReadLinks(identity.userID, ids)

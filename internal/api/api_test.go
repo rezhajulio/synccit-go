@@ -6,6 +6,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"mime/multipart"
@@ -13,10 +14,13 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/crypto/argon2"
 
 	"github.com/rezhajulio/synccit-go/internal/auth"
 	"github.com/rezhajulio/synccit-go/internal/store"
@@ -45,6 +49,23 @@ func createUser(t testing.TB, st *store.Store, username, password string) int64 
 	return id
 }
 
+// createFastUser creates a user with a valid low-cost argon2id hash so tests
+// that execute dozens of real password verifications stay fast under -race.
+func createFastUser(t testing.TB, st *store.Store, username, password string) int64 {
+	t.Helper()
+	salt := []byte("0123456789abcdef")
+	key := argon2.IDKey([]byte(password), salt, 1, 64, 1, 32)
+	hash := fmt.Sprintf("$argon2id$v=%d$m=64,t=1,p=1$%s$%s",
+		argon2.Version,
+		base64.RawStdEncoding.EncodeToString(salt),
+		base64.RawStdEncoding.EncodeToString(key))
+	id, err := st.CreateUser(username, hash, "", 1000, "test", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
 func post(t testing.TB, h http.Handler, path string, form url.Values) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(form.Encode()))
@@ -57,6 +78,17 @@ func post(t testing.TB, h http.Handler, path string, form url.Values) *httptest.
 func postJSON(t testing.TB, h http.Handler, path, payload string) *httptest.ResponseRecorder {
 	t.Helper()
 	return post(t, h, path, url.Values{"data": {payload}, "type": {"json"}})
+}
+
+func postJSONFromIP(t testing.TB, h http.Handler, path, remoteAddr, payload string) *httptest.ResponseRecorder {
+	t.Helper()
+	form := url.Values{"data": {payload}, "type": {"json"}}
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.RemoteAddr = remoteAddr
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
 }
 
 type errResp struct {
@@ -662,6 +694,9 @@ func TestMarshalJSONInvalidUTF8(t *testing.T) {
 	if raw == "" {
 		t.Fatal("marshalJSON returned empty string on invalid UTF-8")
 	}
+	if !utf8.ValidString(raw) {
+		t.Fatalf("marshalJSON output %q is not valid UTF-8", raw)
+	}
 	var out map[string]string
 	if err := json.Unmarshal([]byte(raw), &out); err != nil {
 		t.Fatalf("marshalJSON output %q is not valid JSON: %v", raw, err)
@@ -817,14 +852,22 @@ func TestPlaintextUpdateEmptyLinksAndReadEmptyLinks(t *testing.T) {
 		t.Fatalf("plaintext empty links + empty comment id = %q", rec.Body.String())
 	}
 
-	// Read with omitted/empty/comma-only links returns "no links requested".
+	// Read with omitted, empty, or comma-only links returns "no links found".
+	rec = post(t, h, "/api.php", url.Values{
+		"username": {"james"}, "auth": {"9m89x0"}, "mode": {"read"},
+	})
+	if rec.Body.String() != "error: no links found" || rec.Header().Get("X-Error") != "no links found" {
+		t.Fatalf("plaintext read omitted links -> %q (X-Error=%q), want 'error: no links found'",
+			rec.Body.String(), rec.Header().Get("X-Error"))
+	}
 	for _, linksVal := range []string{"", ","} {
 		rec = post(t, h, "/api.php", url.Values{
 			"username": {"james"}, "auth": {"9m89x0"}, "mode": {"read"},
 			"links": {linksVal},
 		})
-		if rec.Body.String() != "error: no links requested" {
-			t.Fatalf("plaintext read links=%q -> %q, want 'error: no links requested'", linksVal, rec.Body.String())
+		if rec.Body.String() != "error: no links found" || rec.Header().Get("X-Error") != "no links found" {
+			t.Fatalf("plaintext read links=%q -> %q (X-Error=%q), want 'error: no links found'",
+				linksVal, rec.Body.String(), rec.Header().Get("X-Error"))
 		}
 	}
 }
@@ -846,6 +889,15 @@ func TestXMLAutoDetectWhitespaceAndBOM(t *testing.T) {
 	}
 }
 
+func assertRetryAfterHeader(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	ra := rec.Header().Get("Retry-After")
+	secs, err := strconv.Atoi(ra)
+	if err != nil || secs < 1 {
+		t.Fatalf("Retry-After = %q (err=%v), want positive integer seconds", ra, err)
+	}
+}
+
 func TestAuthRateLimitingAndPWSem(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
@@ -853,7 +905,7 @@ func TestAuthRateLimitingAndPWSem(t *testing.T) {
 	}
 	t.Cleanup(func() { st.Close() })
 
-	uid := createUser(t, st, "james", "password123")
+	uid := createFastUser(t, st, "james", "password123")
 	if err := st.InsertAuthCode(uid, "james", "9m89x0", "browser", 1000, "test"); err != nil {
 		t.Fatal(err)
 	}
@@ -861,72 +913,114 @@ func TestAuthRateLimitingAndPWSem(t *testing.T) {
 	srv := NewServer(st, false)
 	h := srv.Handler()
 
-	// Send defaultAuthRateLimit (30) failed auth attempts from the same IP.
-	// Use a nonexistent user so Argon2id is not invoked 30 times in the test.
-	for i := range defaultAuthRateLimit {
-		rec := postJSON(t, h, "/api.php", `{"username":"ghost","auth":"wrong","mode":"read","links":[{"id":"111111"}]}`)
+	// Cross-IP non-lockout: 30 failed password attempts for "james" from 1.2.3.4:1000
+	// trigger 429 with Retry-After for 1.2.3.4, while "james" from 5.6.7.8:2000 still
+	// succeeds on /api.php (password fallback + addauth) and /account.php (login).
+	for i := range defaultAuthIPUserLimit {
+		rec := postJSONFromIP(t, h, "/api.php", "1.2.3.4:1000",
+			`{"username":"james","auth":"wrong","mode":"read","links":[{"id":"111111"}]}`)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("attempt %d: status = %d, want 200", i+1, rec.Code)
+			t.Fatalf("attacker attempt %d: status = %d, want 200", i+1, rec.Code)
 		}
 	}
-
-	// 31st failed auth attempt from the same IP hits 429 (even for a real user,
-	// without executing Argon2id).
-	rec := postJSON(t, h, "/api.php", `{"username":"james","auth":"wrong","mode":"read","links":[{"id":"111111"}]}`)
+	// 31st attempt from attacker IP (case-insensitive username) hits 429 with Retry-After.
+	rec := postJSONFromIP(t, h, "/api.php", "1.2.3.4:1000",
+		`{"username":"JAMES","auth":"wrong","mode":"read","links":[{"id":"111111"}]}`)
 	if rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("31st attempt status = %d, want 429 (body=%q)", rec.Code, rec.Body.String())
 	}
 	if rec.Header().Get("X-Error") != "too many requests" {
 		t.Fatalf("429 X-Error = %q", rec.Header().Get("X-Error"))
 	}
+	assertRetryAfterHeader(t, rec)
 	if got := decodeResp(t, rec); got.Error != "too many requests" {
 		t.Fatalf("429 body = %+v", got)
 	}
-
-	// Valid device auth code MUST still work from the same IP.
-	rec = postJSON(t, h, "/api.php", `{"username":"james","auth":"9m89x0","mode":"update","links":[{"id":"ok0001"}]}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("valid device code status = %d, want 200", rec.Code)
+	// Attacker IP is also blocked for "james" on /account.php login.
+	rec = postJSONFromIP(t, h, "/account.php", "1.2.3.4:1000",
+		`{"username":"james","password":"password123","mode":"login"}`)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("attacker account login status = %d, want 429", rec.Code)
 	}
-	if got := decodeResp(t, rec); got.Success != "1 links updated" {
-		t.Fatalf("valid device code resp = %+v", got)
+	assertRetryAfterHeader(t, rec)
+
+	// Legitimate user from 5.6.7.8:2000 still succeeds on all password auth paths:
+	// 1) /api.php password fallback
+	rec = postJSONFromIP(t, h, "/api.php", "5.6.7.8:2000",
+		`{"username":"james","auth":"password123","mode":"update","links":[{"id":"cross1"}]}`)
+	if rec.Code != http.StatusOK || decodeResp(t, rec).Success != "1 links updated" {
+		t.Fatalf("cross-IP /api.php password fallback = %d %s", rec.Code, rec.Body.String())
+	}
+	// 2) /api.php addauth
+	rec = postJSONFromIP(t, h, "/api.php", "5.6.7.8:2000",
+		`{"username":"james","password":"password123","device":"laptop","mode":"addauth"}`)
+	if rec.Code != http.StatusOK || decodeResp(t, rec).Success != "device key added" {
+		t.Fatalf("cross-IP /api.php addauth = %d %s", rec.Code, rec.Body.String())
+	}
+	// 3) /account.php login
+	rec = postJSONFromIP(t, h, "/account.php", "5.6.7.8:2000",
+		`{"username":"james","password":"password123","mode":"login"}`)
+	if rec.Code != http.StatusOK || decodeResp(t, rec).Success != "login hash added" {
+		t.Fatalf("cross-IP /account.php login = %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Username bucket rate limiting across distinct IPs.
-	srv2 := NewServer(st, false)
-	srv2.authLimiter = newRateLimiter(3, time.Minute)
-	h2 := srv2.Handler()
-	for i := range 3 {
-		req := httptest.NewRequest(http.MethodPost, "/account.php",
-			strings.NewReader(url.Values{"data": {`{"username":"ghost2","password":"wrong","mode":"login"}`}}.Encode()))
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req.RemoteAddr = fmt.Sprintf("10.0.0.%d:1234", i+1)
-		rec := httptest.NewRecorder()
-		h2.ServeHTTP(rec, req)
+	// Valid device auth code MUST still work even from the rate-limited attacker IP.
+	rec = postJSONFromIP(t, h, "/api.php", "1.2.3.4:1000",
+		`{"username":"james","auth":"9m89x0","mode":"update","links":[{"id":"ok0001"}]}`)
+	if rec.Code != http.StatusOK || decodeResp(t, rec).Success != "1 links updated" {
+		t.Fatalf("valid device code from limited IP = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Per-IP limit (defaultAuthIPLimit = 120) across distinct usernames from one IP.
+	srvIP := NewServer(st, false)
+	hIP := srvIP.Handler()
+	for i := range defaultAuthIPLimit {
+		user := fmt.Sprintf("ghost_%d", i)
+		rec := postJSONFromIP(t, hIP, "/api.php", "9.9.9.9:5000",
+			`{"username":"`+user+`","auth":"wrong","mode":"read","links":[{"id":"111111"}]}`)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("user-bucket attempt %d status = %d, want 200", i+1, rec.Code)
+			t.Fatalf("per-IP attempt %d: status = %d, want 200", i+1, rec.Code)
 		}
 	}
-	req := httptest.NewRequest(http.MethodPost, "/account.php",
-		strings.NewReader(url.Values{"data": {`{"username":"GHOST2","password":"wrong","mode":"login"}`}}.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.RemoteAddr = "10.0.0.99:1234"
-	rec = httptest.NewRecorder()
-	h2.ServeHTTP(rec, req)
+	rec = postJSONFromIP(t, hIP, "/api.php", "9.9.9.9:5000",
+		`{"username":"brandnewuser","auth":"wrong","mode":"read","links":[{"id":"111111"}]}`)
 	if rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("user-bucket 4th attempt status = %d, want 429", rec.Code)
+		t.Fatalf("per-IP 121st attempt status = %d, want 429", rec.Code)
 	}
+	assertRetryAfterHeader(t, rec)
+
+	// Registration rate limiting (reg:<ip>, defaultRegIPLimit = 30) on createAccount.
+	srvReg := NewServer(st, true)
+	hReg := srvReg.Handler()
+	for range defaultRegIPLimit - 1 {
+		srvReg.authLimiter.record("reg:8.8.8.8")
+	}
+	// 30th registration attempt is allowed (even if username already exists).
+	rec = postJSONFromIP(t, hReg, "/api.php", "8.8.8.8:4000",
+		`{"username":"james","password":"password123","mode":"create"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("30th registration attempt status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
+	}
+	// 31st registration attempt from same IP hits 429 with Retry-After.
+	rec = postJSONFromIP(t, hReg, "/api.php", "8.8.8.8:4000",
+		`{"username":"newreguser","password":"password123","mode":"create"}`)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("31st registration attempt status = %d, want 429 (body=%q)", rec.Code, rec.Body.String())
+	}
+	assertRetryAfterHeader(t, rec)
 
 	// Rate limiter window expiration & pruning.
 	now := time.Unix(1000, 0)
-	rl := newRateLimiter(2, time.Minute)
+	rl := newRateLimiter(time.Minute)
 	rl.nowFunc = func() time.Time { return now }
 	rl.lastPrune = now
-	if !rl.allow("k1") || !rl.allow("k1") || rl.allow("k1") {
-		t.Fatal("rateLimiter did not enforce limit=2")
+	rl.record("k1")
+	rl.record("k1")
+	if lim, retry := rl.limited(rateCheck{key: "k1", limit: 2}); !lim || retry != time.Minute {
+		t.Fatalf("rateLimiter limited(k1) = (%v, %v), want (true, 1m)", lim, retry)
 	}
 	now = now.Add(time.Minute + time.Second)
-	if !rl.allow("k2") {
+	if lim, _ := rl.limited(rateCheck{key: "k2", limit: 2}); lim {
 		t.Fatal("rateLimiter did not allow after window elapsed")
 	}
 	if _, stillPresent := rl.buckets["k1"]; stillPresent {
@@ -940,7 +1034,7 @@ func TestAuthRateLimitingAndPWSem(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	req = httptest.NewRequest(http.MethodPost, "/account.php",
+	req := httptest.NewRequest(http.MethodPost, "/account.php",
 		strings.NewReader(url.Values{"data": {`{"username":"james","password":"password123","mode":"login"}`}}.Encode())).WithContext(ctx)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
@@ -950,6 +1044,92 @@ func TestAuthRateLimitingAndPWSem(t *testing.T) {
 	}
 	for range cap(srv3.pwSem) {
 		<-srv3.pwSem
+	}
+}
+
+func TestSuccessfulPasswordAuthNeverTripsRateLimit(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	createFastUser(t, st, "james", "password123")
+	srv := NewServer(st, false)
+	h := srv.Handler()
+
+	// >35 consecutive successful password-fallback sync requests from the same IP.
+	for i := range 40 {
+		rec := postJSONFromIP(t, h, "/api.php", "203.0.113.10:5555",
+			fmt.Sprintf(`{"username":"james","auth":"password123","mode":"update","links":[{"id":"pw%04d"}]}`, i))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("password-fallback sync %d: status = %d, want 200 (body=%q)", i+1, rec.Code, rec.Body.String())
+		}
+		if got := decodeResp(t, rec); got.Success != "1 links updated" {
+			t.Fatalf("password-fallback sync %d: resp = %+v", i+1, got)
+		}
+	}
+
+	// >35 consecutive successful account.php logins from the same IP.
+	for i := range 40 {
+		rec := postJSONFromIP(t, h, "/account.php", "203.0.113.10:5555",
+			`{"username":"james","password":"password123","mode":"login"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("account login %d: status = %d, want 200 (body=%q)", i+1, rec.Code, rec.Body.String())
+		}
+		if got := decodeResp(t, rec); got.Success != "login hash added" {
+			t.Fatalf("account login %d: resp = %+v", i+1, got)
+		}
+	}
+}
+
+func TestRateLimiterCapacityFailClosed(t *testing.T) {
+	now := time.Unix(2000, 0)
+	rl := newRateLimiter(time.Minute)
+	rl.nowFunc = func() time.Time { return now }
+	rl.lastPrune = now
+
+	// Block an attacker key first.
+	attackerKey := "ipuser:1.2.3.4\x00james"
+	for range defaultAuthIPUserLimit {
+		rl.record(attackerKey)
+	}
+	if lim, _ := rl.limited(rateCheck{key: attackerKey, limit: defaultAuthIPUserLimit}); !lim {
+		t.Fatal("attackerKey should be limited before capacity fill")
+	}
+
+	// Fill authLimiter up to maxRateLimiterBuckets with random keys.
+	for i := 0; len(rl.buckets) < maxRateLimiterBuckets; i++ {
+		rl.buckets[fmt.Sprintf("flood:%d", i)] = rateBucket{count: 1, resetAt: now.Add(time.Minute)}
+	}
+	if len(rl.buckets) != maxRateLimiterBuckets {
+		t.Fatalf("bucket count = %d, want %d", len(rl.buckets), maxRateLimiterBuckets)
+	}
+
+	// Attempting to record or check additional unknown keys MUST NOT wipe/reset
+	// existing buckets, MUST keep attackerKey blocked, and MUST fail closed for
+	// unknown keys until the window expires.
+	rl.record("flood:overflow")
+	if len(rl.buckets) != maxRateLimiterBuckets {
+		t.Fatalf("bucket count after overflow record = %d, want %d (must not clear)", len(rl.buckets), maxRateLimiterBuckets)
+	}
+	if b, ok := rl.buckets[attackerKey]; !ok || b.count != defaultAuthIPUserLimit {
+		t.Fatalf("attackerKey bucket = (%+v, %v), want count=%d intact", b, ok, defaultAuthIPUserLimit)
+	}
+	if lim, retry := rl.limited(rateCheck{key: attackerKey, limit: defaultAuthIPUserLimit}); !lim || retry != time.Minute {
+		t.Fatalf("attackerKey limited at capacity = (%v, %v), want (true, 1m)", lim, retry)
+	}
+	if lim, retry := rl.limited(rateCheck{key: "ip:99.99.99.99", limit: defaultAuthIPLimit}); !lim || retry != time.Minute {
+		t.Fatalf("unknown key limited at capacity = (%v, %v), want (true, 1m)", lim, retry)
+	}
+
+	// Once the window expires, pruning frees capacity and new keys are allowed again.
+	now = now.Add(time.Minute + time.Second)
+	if lim, _ := rl.limited(rateCheck{key: "ip:99.99.99.99", limit: defaultAuthIPLimit}); lim {
+		t.Fatal("unknown key should be allowed after window expires and buckets prune")
+	}
+	if len(rl.buckets) != 0 {
+		t.Fatalf("expected all expired buckets pruned, got %d remaining", len(rl.buckets))
 	}
 }
 
@@ -975,7 +1155,7 @@ func TestInputAndBatchLimits(t *testing.T) {
 		t.Fatalf("account addauth long device = %+v", got)
 	}
 
-	// Too many links on JSON update and read (> 5000).
+	// Too many links on JSON update and read (> 5000) return HTTP 413.
 	var lb strings.Builder
 	lb.WriteString(`{"username":"james","auth":"9m89x0","mode":"update","links":[`)
 	for i := range maxLinksPerRequest + 1 {
@@ -986,30 +1166,57 @@ func TestInputAndBatchLimits(t *testing.T) {
 	}
 	lb.WriteString(`]}`)
 	rec = postJSON(t, h, "/api.php", lb.String())
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("too many links update status = %d, want 413", rec.Code)
+	}
+	if rec.Header().Get("X-Error") != "too many links" {
+		t.Fatalf("too many links update X-Error = %q", rec.Header().Get("X-Error"))
+	}
 	if got := decodeResp(t, rec); got.Error != "too many links" {
 		t.Fatalf("too many links update = %+v", got)
 	}
 
 	readTooMany := strings.Replace(lb.String(), `"mode":"update"`, `"mode":"read"`, 1)
 	rec = postJSON(t, h, "/api.php", readTooMany)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("too many links read status = %d, want 413", rec.Code)
+	}
+	if rec.Header().Get("X-Error") != "too many links" {
+		t.Fatalf("too many links read X-Error = %q", rec.Header().Get("X-Error"))
+	}
 	if got := decodeResp(t, rec); got.Error != "too many links" {
 		t.Fatalf("too many links read = %+v", got)
 	}
 
-	// Too many links on plaintext update (> 5000).
+	// Too many links on plaintext update and read (> 5000) return HTTP 413.
 	plainIDs := make([]string, maxLinksPerRequest+1)
 	for i := range plainIDs {
 		plainIDs[i] = fmt.Sprintf("p%05d", i)
 	}
+	joinedPlainIDs := strings.Join(plainIDs, ",")
 	rec = post(t, h, "/api.php", url.Values{
 		"username": {"james"}, "auth": {"9m89x0"}, "mode": {"update"},
-		"links": {strings.Join(plainIDs, ",")},
+		"links": {joinedPlainIDs},
 	})
-	if rec.Body.String() != "error: too many links" {
-		t.Fatalf("plaintext too many links = %q", rec.Body.String())
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("plaintext too many links update status = %d, want 413", rec.Code)
+	}
+	if rec.Header().Get("X-Error") != "too many links" || rec.Body.String() != "error: too many links" {
+		t.Fatalf("plaintext too many links update = %q (X-Error=%q)", rec.Body.String(), rec.Header().Get("X-Error"))
 	}
 
-	// Too many devices on account delete (> 500).
+	rec = post(t, h, "/api.php", url.Values{
+		"username": {"james"}, "auth": {"9m89x0"}, "mode": {"read"},
+		"links": {joinedPlainIDs},
+	})
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("plaintext too many links read status = %d, want 413", rec.Code)
+	}
+	if rec.Header().Get("X-Error") != "too many links" || rec.Body.String() != "error: too many links" {
+		t.Fatalf("plaintext too many links read = %q (X-Error=%q)", rec.Body.String(), rec.Header().Get("X-Error"))
+	}
+
+	// Too many devices on account delete (> 500) returns HTTP 413.
 	var db strings.Builder
 	db.WriteString(`{"username":"james","login":"` + token + `","mode":"delete","devices":[`)
 	for i := range maxDevicesPerRequest + 1 {
@@ -1020,6 +1227,12 @@ func TestInputAndBatchLimits(t *testing.T) {
 	}
 	db.WriteString(`]}`)
 	rec = postJSON(t, h, "/account.php", db.String())
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("too many devices delete status = %d, want 413", rec.Code)
+	}
+	if rec.Header().Get("X-Error") != "too many devices" {
+		t.Fatalf("too many devices delete X-Error = %q", rec.Header().Get("X-Error"))
+	}
 	if got := decodeResp(t, rec); got.Error != "too many devices" {
 		t.Fatalf("too many devices delete = %+v", got)
 	}

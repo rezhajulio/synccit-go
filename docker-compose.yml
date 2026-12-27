@@ -4,14 +4,16 @@ services:
     ports:
       - "8080:8080"
     volumes:
-      - synccit-data:/data
-      # To use a host bind mount instead, create and chown the directory first
-      # (`mkdir -p ./data && chown 1000:1000 ./data`), then replace the line above with:
-      # - ./data:/data
+      # On Linux first-time installs, create and chown the host directory to match
+      # the container UID/GID (1000:1000): `mkdir -p ./data && chown 1000:1000 ./data`
+      - ./data:/data
+      # Optional alternative: use a Docker-managed named volume instead of a bind mount
+      # (and uncomment the top-level `volumes:` block below):
+      # - synccit-data:/data
     environment:
       SYNCCIT_DB: /data/synccit.db
       # SYNCCIT_ALLOW_REGISTRATION: "true"  # default: locked, use the CLI
     restart: unless-stopped
 
-volumes:
-  synccit-data:
+# volumes:
+#   synccit-data:

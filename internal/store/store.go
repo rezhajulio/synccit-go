@@ -107,7 +107,6 @@ var schemaStatements = []string{
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_authcodes_authhash ON authcodes(authhash)`,
 	`CREATE INDEX IF NOT EXISTS idx_authcodes_userid ON authcodes(userid)`,
-	`CREATE UNIQUE INDEX IF NOT EXISTS idx_authcodes_userid_authhash ON authcodes(userid, authhash)`,
 	`CREATE TABLE IF NOT EXISTS links (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		linkid TEXT NOT NULL,
@@ -146,6 +145,83 @@ var schemaStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_apps_platform ON apps(platform)`,
 }
 
+func indexExists(db *sql.DB, name string) (bool, error) {
+	var found string
+	err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?`, name).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ensureCaseInsensitiveUserIndex creates a UNIQUE COLLATE NOCASE index on
+// user(username) so upgraded pre-existing databases enforce case-insensitive
+// uniqueness and can use the index for COLLATE NOCASE lookups. If colliding
+// case-variant usernames already exist, it fails with an actionable error
+// instead of silently allowing ambiguous lookups or deleting accounts.
+func ensureCaseInsensitiveUserIndex(db *sql.DB) error {
+	exists, err := indexExists(db, "idx_user_username_nocase")
+	if err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+	rows, err := db.Query(`SELECT LOWER(username) FROM user GROUP BY LOWER(username) HAVING COUNT(*) > 1 ORDER BY LOWER(username) LIMIT 5`)
+	if err != nil {
+		return err
+	}
+	var dupes []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return err
+		}
+		dupes = append(dupes, name)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if len(dupes) > 0 {
+		return fmt.Errorf("cannot enforce case-insensitive usernames due to existing case-variant duplicate users: [%s]", strings.Join(dupes, ", "))
+	}
+	_, err = db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_user_username_nocase ON user(username COLLATE NOCASE)`)
+	return err
+}
+
+// ensureAuthCodesUniqueIndex deduplicates pre-existing duplicate
+// (userid, authhash) rows keeping the earliest row, then creates the unique
+// index on authcodes(userid, authhash).
+func ensureAuthCodesUniqueIndex(db *sql.DB) error {
+	exists, err := indexExists(db, "idx_authcodes_userid_authhash")
+	if err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM authcodes WHERE id NOT IN (SELECT MIN(id) FROM authcodes GROUP BY userid, authhash)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_authcodes_userid_authhash ON authcodes(userid, authhash)`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // Open opens (creating if needed) the SQLite database at path, applies the
 // required pragmas, and creates the schema if it does not exist yet.
 func Open(path string) (*Store, error) {
@@ -173,6 +249,14 @@ func Open(path string) (*Store, error) {
 			db.Close()
 			return nil, fmt.Errorf("schema: %w", err)
 		}
+	}
+	if err := ensureCaseInsensitiveUserIndex(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("schema: %w", err)
+	}
+	if err := ensureAuthCodesUniqueIndex(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("schema: %w", err)
 	}
 	return s, nil
 }
@@ -231,10 +315,27 @@ func (s *Store) CreateUser(username, passwordHash, email string, created int64, 
 func IsUniqueViolation(err error) bool { return isUniqueViolation(err) }
 
 // UpdatePasswordHash replaces a user's stored password hash (used for the
-// transparent legacy->argon2id rehash and for `user passwd`).
+// transparent legacy->argon2id rehash during login without revoking sessions).
 func (s *Store) UpdatePasswordHash(userID int64, hash string) error {
 	_, err := s.DB.Exec(`UPDATE user SET password_hash = ? WHERE id = ?`, hash, userID)
 	return err
+}
+
+// UpdatePasswordAndRevokeLogins replaces a user's stored password hash and
+// deletes all of their account-API login tokens in a single transaction.
+func (s *Store) UpdatePasswordAndRevokeLogins(userID int64, hash string) error {
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE user SET password_hash = ? WHERE id = ?`, hash, userID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM logincodes WHERE userid = ?`, userID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ListUsers returns all users ordered by id.
@@ -367,17 +468,34 @@ func (s *Store) InsertLoginCode(userID int64, token string, now int64) error {
 
 // FindLoginUser resolves an account-API login token to a user id, joining
 // logincodes and user exactly like the original checkAuth(). Matches both
-// sha256-hashed tokens and pre-existing legacy plaintext rows.
+// sha256-hashed tokens and pre-existing legacy plaintext rows (never matching
+// a stored sha256:... hash directly as a bearer token), transparently upgrading
+// matched legacy plaintext rows to hashed-at-rest.
 func (s *Store) FindLoginUser(username, token string) (int64, error) {
-	var userID int64
+	if token == "" {
+		return 0, ErrNotFound
+	}
+	hashed := hashLoginToken(token)
+	var loginID, userID int64
+	var storedHash string
 	err := s.DB.QueryRow(
-		`SELECT user.id FROM logincodes JOIN user ON user.id = logincodes.userid
-		 WHERE user.username = ? COLLATE NOCASE AND logincodes.authhash IN (?, ?) LIMIT 1`,
-		username, hashLoginToken(token), token).Scan(&userID)
+		`SELECT logincodes.id, user.id, logincodes.authhash
+		 FROM logincodes JOIN user ON user.id = logincodes.userid
+		 WHERE user.username = ? COLLATE NOCASE
+		   AND (logincodes.authhash = ? OR (logincodes.authhash = ? AND logincodes.authhash NOT LIKE 'sha256:%'))
+		 LIMIT 1`,
+		username, hashed, token).Scan(&loginID, &userID, &storedHash)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, ErrNotFound
 	}
-	return userID, err
+	if err != nil {
+		return 0, err
+	}
+	if !strings.HasPrefix(storedHash, "sha256:") {
+		// Best-effort transparent upgrade of legacy plaintext login token.
+		_, _ = s.DB.Exec(`UPDATE logincodes SET authhash = ? WHERE id = ?`, hashed, loginID)
+	}
+	return userID, nil
 }
 
 // DeleteLoginCodesByUserID revokes all account-API login tokens for a user.

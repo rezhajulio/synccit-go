@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/rezhajulio/synccit-go/internal/auth"
@@ -60,7 +61,7 @@ func NewServer(st *store.Store, allowRegistration bool) *Server {
 		store:             st,
 		allowRegistration: allowRegistration,
 		pwSem:             make(chan struct{}, semCap),
-		authLimiter:       newRateLimiter(defaultAuthRateLimit, defaultAuthRateWindow),
+		authLimiter:       newRateLimiter(defaultAuthRateWindow),
 	}
 }
 
@@ -328,16 +329,23 @@ func (x *xmlRequest) toRequestData() *requestData {
 
 // parseFormRequest caps the request body size and parses either
 // multipart/form-data or application/x-www-form-urlencoded forms.
-func parseFormRequest(w http.ResponseWriter, r *http.Request) error {
+// Callers should defer the returned cleanup function to remove any temporary
+// files created during multipart parsing.
+func parseFormRequest(w http.ResponseWriter, r *http.Request) (cleanup func(), err error) {
+	cleanup = func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}
 	if r.Body != nil {
 		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	}
 	if ct := r.Header.Get("Content-Type"); ct != "" {
 		if mediaType, _, err := mime.ParseMediaType(ct); err == nil && mediaType == "multipart/form-data" {
-			return r.ParseMultipartForm(maxRequestBodyBytes)
+			return cleanup, r.ParseMultipartForm(maxRequestBodyBytes)
 		}
 	}
-	return r.ParseForm()
+	return cleanup, r.ParseForm()
 }
 
 func writeFormParseError(w http.ResponseWriter, f format, err error) {
@@ -352,15 +360,16 @@ func writeFormParseError(w http.ResponseWriter, f format, err error) {
 // parseDataRequest parses a request carrying a POST form field `data`
 // (JSON or XML). It reports false when an error response has already been
 // written (or when there is no data field at all — the caller decides what
-// that means).
-func parseDataRequest(w http.ResponseWriter, r *http.Request) (rd *requestData, f format, hasData bool, ok bool) {
-	if err := parseFormRequest(w, r); err != nil {
+// that means). Callers should defer the returned cleanup function.
+func parseDataRequest(w http.ResponseWriter, r *http.Request) (rd *requestData, f format, hasData bool, cleanup func(), ok bool) {
+	cleanup, err := parseFormRequest(w, r)
+	if err != nil {
 		writeFormParseError(w, formatText, err)
-		return nil, formatText, false, false
+		return nil, formatText, false, cleanup, false
 	}
 	_, hasData = r.PostForm["data"]
 	if !hasData {
-		return nil, formatText, false, true
+		return nil, formatText, false, cleanup, true
 	}
 	data := strings.TrimPrefix(r.PostForm.Get("data"), "\xef\xbb\xbf")
 	trimmed := strings.TrimSpace(data)
@@ -369,9 +378,9 @@ func parseDataRequest(w http.ResponseWriter, r *http.Request) (rd *requestData, 
 		var xr xmlRequest
 		if err := xml.Unmarshal([]byte(trimmed), &xr); err != nil {
 			writeError(w, formatXML, "xml error")
-			return nil, f, true, false
+			return nil, f, true, cleanup, false
 		}
-		return xr.toRequestData(), f, true, true
+		return xr.toRequestData(), f, true, cleanup, true
 	}
 	f = formatJSON
 	var jr jsonRequest
@@ -379,9 +388,9 @@ func parseDataRequest(w http.ResponseWriter, r *http.Request) (rd *requestData, 
 		// The original prints "json error ".json_last_error(); 4 is PHP's
 		// JSON_ERROR_SYNTAX.
 		writeError(w, formatJSON, "json error 4")
-		return nil, f, true, false
+		return nil, f, true, cleanup, false
 	}
-	return jr.toRequestData(), f, true, true
+	return jr.toRequestData(), f, true, cleanup, true
 }
 
 // ---- response writers (match the original xerror/xsuccess/xdevice/xlogin) ----
@@ -509,15 +518,33 @@ func (s *Server) releasePWSem() {
 	}
 }
 
-func (s *Server) allowAuthAttempt(r *http.Request, username string) bool {
+func (s *Server) authRateLimited(r *http.Request, username string) (bool, time.Duration) {
 	if s.authLimiter == nil {
-		return true
+		return false, 0
 	}
-	ipKey := "ip:" + remoteIP(r)
-	if username == "" {
-		return s.authLimiter.allow(ipKey)
+	ip := remoteIP(r)
+	ipUserKey := "ipuser:" + ip + "\x00" + strings.ToLower(username)
+	ipKey := "ip:" + ip
+	return s.authLimiter.limited(
+		rateCheck{key: ipUserKey, limit: defaultAuthIPUserLimit},
+		rateCheck{key: ipKey, limit: defaultAuthIPLimit},
+	)
+}
+
+func (s *Server) recordAuthFailure(r *http.Request, username string) {
+	if s.authLimiter == nil {
+		return
 	}
-	return s.authLimiter.allow(ipKey, "user:"+strings.ToLower(username))
+	ip := remoteIP(r)
+	ipUserKey := "ipuser:" + ip + "\x00" + strings.ToLower(username)
+	ipKey := "ip:" + ip
+	s.authLimiter.record(ipUserKey, ipKey)
+}
+
+func writeTooManyRequests(w http.ResponseWriter, f format, retryAfter time.Duration) {
+	secs := max(1, int(math.Ceil(retryAfter.Seconds())))
+	w.Header().Set("Retry-After", strconv.Itoa(secs))
+	writeErrorStatus(w, http.StatusTooManyRequests, f, "too many requests")
 }
 
 // verifyPassword checks a password against a user row and, on a successful
@@ -556,9 +583,13 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request, req *requ
 		writeError(w, f, msg)
 		return
 	}
-	if !s.allowAuthAttempt(r, req.Username) {
-		writeErrorStatus(w, http.StatusTooManyRequests, f, "too many requests")
-		return
+	if s.authLimiter != nil {
+		regKey := "reg:" + remoteIP(r)
+		if limited, retryAfter := s.authLimiter.limited(rateCheck{key: regKey, limit: defaultRegIPLimit}); limited {
+			writeTooManyRequests(w, f, retryAfter)
+			return
+		}
+		s.authLimiter.record(regKey)
 	}
 	hash, err := s.hashPassword(r.Context(), req.Password)
 	if err != nil {

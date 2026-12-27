@@ -5,9 +5,12 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"net"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -134,6 +137,12 @@ func TestCLIServeRoutingAndArgs(t *testing.T) {
 	if strings.Contains(errOut, "unknown command") {
 		t.Fatalf("--addr without serve hit unknown command: %q", errOut)
 	}
+
+	// Bare `--` must be rejected with exit code 2 and must not start the server.
+	code, _, errOut = run(t, "--")
+	if code != 2 || !strings.Contains(errOut, "unknown command: --") {
+		t.Fatalf("bare --: code=%d err=%q", code, errOut)
+	}
 }
 
 func TestCLIFlagParsingErrorsAndEmptyPassword(t *testing.T) {
@@ -240,6 +249,11 @@ func TestCLIPasswdRevokesLoginCodes(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("user add: code=%d err=%q", code, errOut)
 	}
+	code, out, errOut := run(t, "device", "add", "alice", "my phone")
+	if code != 0 {
+		t.Fatalf("device add: code=%d err=%q", code, errOut)
+	}
+	deviceCode := strings.TrimSpace(out[strings.LastIndex(out, ": ")+2:])
 
 	st, err := store.Open(dbPath)
 	if err != nil {
@@ -259,6 +273,9 @@ func TestCLIPasswdRevokesLoginCodes(t *testing.T) {
 	if _, err := st.FindLoginUser("alice", token); err != nil {
 		t.Fatalf("expected login token to be valid before passwd: %v", err)
 	}
+	if _, err := st.FindAuthCode("alice", deviceCode); err != nil {
+		t.Fatalf("expected device auth code to be valid before passwd: %v", err)
+	}
 	st.Close()
 
 	code, _, errOut = run(t, "user", "passwd", "alice", "--password", "rotated-pw")
@@ -274,6 +291,22 @@ func TestCLIPasswdRevokesLoginCodes(t *testing.T) {
 	if _, err := st.FindLoginUser("alice", token); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("FindLoginUser after passwd: got err=%v, want store.ErrNotFound", err)
 	}
+	ac, err := st.FindAuthCode("alice", deviceCode)
+	if err != nil {
+		t.Fatalf("FindAuthCode after passwd: got err=%v, want preserved device code", err)
+	}
+	if ac.AuthHash != deviceCode {
+		t.Fatalf("FindAuthCode after passwd: got %q, want %q", ac.AuthHash, deviceCode)
+	}
+}
+
+type failOnRead struct {
+	t *testing.T
+}
+
+func (r failOnRead) Read([]byte) (int, error) {
+	r.t.Error("stdin should not have been read")
+	return 0, errors.New("unexpected stdin read")
 }
 
 func TestCLIUserAddFailsEarlyBeforePrompt(t *testing.T) {
@@ -312,4 +345,122 @@ func TestCLIUserAddFailsEarlyBeforePrompt(t *testing.T) {
 	if strings.Contains(errOut, "Password:") {
 		t.Fatalf("early existing username prompted for password: %q", errOut)
 	}
+
+	// --password-stdin also fails early without touching stdin on invalid or duplicate username.
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{"invalid username", []string{"user", "add", "ab", "--password-stdin"}, "at least 3 characters"},
+		{"invalid email", []string{"user", "add", "charlie", "--email", "not-an-email", "--password-stdin"}, "email not valid"},
+		{"duplicate username", []string{"user", "add", "alice", "--password-stdin"}, "username already exists"},
+	} {
+		t.Run("password-stdin "+tc.name, func(t *testing.T) {
+			var outBuf, errBuf bytes.Buffer
+			code := Run(tc.args, failOnRead{t: t}, &outBuf, &errBuf)
+			if code != 1 || !strings.Contains(errBuf.String(), tc.wantErr) {
+				t.Fatalf("%s: code=%d err=%q", tc.name, code, errBuf.String())
+			}
+		})
+	}
+}
+
+type notifyBuffer struct {
+	mu     sync.Mutex
+	buf    bytes.Buffer
+	substr string
+	ready  chan struct{}
+	once   sync.Once
+}
+
+func (w *notifyBuffer) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	n, err := w.buf.Write(p)
+	matched := w.substr != "" && strings.Contains(w.buf.String(), w.substr)
+	w.mu.Unlock()
+	if matched {
+		w.once.Do(func() { close(w.ready) })
+	}
+	return n, err
+}
+
+func (w *notifyBuffer) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func TestCLIRunServeWithContext(t *testing.T) {
+	t.Run("graceful shutdown", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "serve.db")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var outBuf bytes.Buffer
+		errBuf := &notifyBuffer{
+			substr: "synccit listening on ",
+			ready:  make(chan struct{}),
+		}
+
+		done := make(chan int, 1)
+		go func() {
+			done <- runServeWithContext(ctx, []string{"--addr", "127.0.0.1:0", "--db", dbPath}, &outBuf, errBuf)
+		}()
+
+		select {
+		case <-errBuf.ready:
+		case code := <-done:
+			t.Fatalf("server exited before listening: code=%d err=%q", code, errBuf.String())
+		case <-time.After(5 * time.Second):
+			cancel()
+			t.Fatalf("timed out waiting for server to start: err=%q", errBuf.String())
+		}
+
+		cancel()
+
+		select {
+		case code := <-done:
+			if code != 0 {
+				t.Fatalf("graceful shutdown exit code=%d, want 0 (err=%q)", code, errBuf.String())
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for graceful shutdown: err=%q", errBuf.String())
+		}
+
+		if !strings.Contains(errBuf.String(), "shutting down...") {
+			t.Fatalf("expected shutting down log, got: %q", errBuf.String())
+		}
+
+		// Verify SQLite DB is intact and cleanly reopenable after shutdown.
+		st, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatalf("reopen db after shutdown: %v", err)
+		}
+		defer st.Close()
+		if _, err := st.ListUsers(); err != nil {
+			t.Fatalf("query reopened db after shutdown: %v", err)
+		}
+	})
+
+	t.Run("port in use", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "busy.db")
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		var outBuf, errBuf bytes.Buffer
+		code := runServeWithContext(context.Background(), []string{"--addr", ln.Addr().String(), "--db", dbPath}, &outBuf, &errBuf)
+		if code != 1 {
+			t.Fatalf("port in use: code=%d want 1 (err=%q)", code, errBuf.String())
+		}
+		if strings.Contains(errBuf.String(), "listening on") {
+			t.Fatalf("port in use must not print 'listening on': %q", errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "serve:") {
+			t.Fatalf("port in use should report serve error: %q", errBuf.String())
+		}
+	})
 }
