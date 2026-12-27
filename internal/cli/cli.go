@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -82,6 +83,17 @@ func Run(args []string, in io.Reader, out, errOut io.Writer) int {
 
 // ---- serve ----
 
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (sw *syncWriter) Write(p []byte) (int, error) {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	return sw.w.Write(p)
+}
+
 func runServe(args []string, out, errOut io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -89,9 +101,10 @@ func runServe(args []string, out, errOut io.Writer) int {
 }
 
 func runServeWithContext(ctx context.Context, onShutdown func(), args []string, out, errOut io.Writer) int {
+	safeErr := &syncWriter{w: errOut}
 	cfg := config.FromEnv()
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	fs.SetOutput(errOut)
+	fs.SetOutput(safeErr)
 	dbPath := fs.String("db", cfg.DBPath, "SQLite database path")
 	addr := fs.String("addr", cfg.Addr, "listen address")
 	allowReg := fs.Bool("allow-registration", cfg.AllowRegistration, "allow API account creation")
@@ -99,7 +112,7 @@ func runServeWithContext(ctx context.Context, onShutdown func(), args []string, 
 		return 2
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(errOut, "unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
+		fmt.Fprintf(safeErr, "unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
 		return 2
 	}
 	cfg.DBPath = *dbPath
@@ -108,19 +121,19 @@ func runServeWithContext(ctx context.Context, onShutdown func(), args []string, 
 
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {
-		fmt.Fprintf(errOut, "open database: %v\n", err)
+		fmt.Fprintf(safeErr, "open database: %v\n", err)
 		return 1
 	}
 	defer st.Close()
 
 	ln, err := net.Listen("tcp", cfg.Addr)
 	if err != nil {
-		fmt.Fprintf(errOut, "serve: %v\n", err)
+		fmt.Fprintf(safeErr, "serve: %v\n", err)
 		return 1
 	}
 	defer ln.Close()
 
-	logger := slog.New(slog.NewTextHandler(errOut, nil))
+	logger := slog.New(slog.NewTextHandler(safeErr, nil))
 	server := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           api.NewServer(st, cfg.AllowRegistration, api.WithLogger(logger)).Handler(),
@@ -129,7 +142,7 @@ func runServeWithContext(ctx context.Context, onShutdown func(), args []string, 
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-	fmt.Fprintf(errOut, "synccit listening on %s (db %s, registration %s)\n",
+	fmt.Fprintf(safeErr, "synccit listening on %s (db %s, registration %s)\n",
 		ln.Addr().String(), cfg.DBPath, map[bool]string{true: "open", false: "locked (CLI only)"}[cfg.AllowRegistration])
 
 	errCh := make(chan error, 1)
@@ -140,7 +153,7 @@ func runServeWithContext(ctx context.Context, onShutdown func(), args []string, 
 	select {
 	case err := <-errCh:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			fmt.Fprintf(errOut, "serve: %v\n", err)
+			fmt.Fprintf(safeErr, "serve: %v\n", err)
 			return 1
 		}
 		return 0
@@ -148,16 +161,16 @@ func runServeWithContext(ctx context.Context, onShutdown func(), args []string, 
 		if onShutdown != nil {
 			onShutdown()
 		}
-		fmt.Fprintln(errOut, "shutting down...")
+		fmt.Fprintln(safeErr, "shutting down...")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := server.Shutdown(shutdownCtx); err != nil {
 			_ = server.Close()
-			fmt.Fprintf(errOut, "shutdown: %v\n", err)
+			fmt.Fprintf(safeErr, "shutdown: %v\n", err)
 			return 1
 		}
 		if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
-			fmt.Fprintf(errOut, "serve: %v\n", err)
+			fmt.Fprintf(safeErr, "serve: %v\n", err)
 			return 1
 		}
 		return 0

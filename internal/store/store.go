@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -92,11 +93,25 @@ type LinkUpdate struct {
 	MarkLink     bool
 }
 
+const defaultJournalSizeLimit = 64 * 1024 * 1024 // 64 MiB
+
 func useSinglePoolPath(path string) bool {
-	return path == "" ||
-		path == ":memory:" ||
-		strings.HasPrefix(path, "file::memory:") ||
-		strings.Contains(path, "mode=memory")
+	if path == "" || path == ":memory:" {
+		return true
+	}
+	if !strings.HasPrefix(path, "file:") {
+		return false
+	}
+	if strings.HasPrefix(path, "file::memory:") {
+		return true
+	}
+	if _, query, ok := strings.Cut(path, "?"); ok {
+		vals, err := url.ParseQuery(query)
+		if err == nil && strings.EqualFold(vals.Get("mode"), "memory") {
+			return true
+		}
+	}
+	return false
 }
 
 func appendURIParams(baseURI, params string) string {
@@ -122,7 +137,10 @@ func fileURIForPath(path string) (string, error) {
 }
 
 func writeDSN(path string) (string, error) {
-	const writePragmas = "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
+	writePragmas := fmt.Sprintf(
+		"_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=journal_size_limit(%d)",
+		defaultJournalSizeLimit,
+	)
 	if path == "" || path == ":memory:" {
 		return path, nil
 	}
@@ -163,6 +181,7 @@ func Open(path string) (*Store, error) {
 		"PRAGMA synchronous=NORMAL",
 		"PRAGMA busy_timeout=5000",
 		"PRAGMA foreign_keys=ON",
+		fmt.Sprintf("PRAGMA journal_size_limit=%d", defaultJournalSizeLimit),
 	} {
 		if _, err := writeDB.Exec(pragma); err != nil {
 			writeDB.Close()
@@ -204,13 +223,16 @@ func Open(path string) (*Store, error) {
 	}, nil
 }
 
-// Close closes the database connection pools.
+// Close closes the database connection pools, running a best-effort WAL
+// truncate checkpoint after readers are closed so the WAL file does not stay
+// bloated across restarts.
 func (s *Store) Close() error {
 	var readErr, writeErr error
 	if s.readDB != nil && s.readDB != s.writeDB {
 		readErr = s.readDB.Close()
 	}
 	if s.writeDB != nil {
+		_, _ = s.writeDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 		writeErr = s.writeDB.Close()
 	}
 	return errors.Join(readErr, writeErr)

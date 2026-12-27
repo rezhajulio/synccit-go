@@ -870,7 +870,7 @@ func TestUpgradeLegacyDBReplacesNonUniqueSameNameIndexes(t *testing.T) {
 }
 
 func TestSchemaVersionFreshUpgradedAndFuture(t *testing.T) {
-	// Fresh DB sets PRAGMA user_version = 1 and omits unused faq / idx_links_userid.
+	// Fresh DB sets PRAGMA user_version = 1, omits unused faq, and keeps idx_links_userid for ORDER BY id.
 	st := openTestStore(t)
 	var version int
 	if err := st.readDB.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
@@ -886,15 +886,13 @@ func TestSchemaVersionFreshUpgradedAndFuture(t *testing.T) {
 	if faqCount != 0 {
 		t.Fatalf("fresh DB unexpectedly created faq table")
 	}
-	if _, exists, err := indexSQL(st.readDB, "idx_links_userid"); err != nil || exists {
-		t.Fatalf("fresh DB should not have redundant idx_links_userid (exists=%v, err=%v)", exists, err)
-	}
 	for _, wantIdx := range []string{
 		"idx_user_username_nocase",
 		"idx_authcodes_authhash",
 		"idx_authcodes_userid",
 		"idx_authcodes_userid_authhash",
 		"idx_authcodes_username_authhash",
+		"idx_links_userid",
 		"idx_links_userid_lastvisit",
 		"idx_links_userid_lastcommenttime",
 		"idx_logincodes_authhash",
@@ -1077,11 +1075,9 @@ func TestUpgradeLegacyDBOrphansFaqAndIndexes(t *testing.T) {
 			t.Fatalf("expected empty faq table to be dropped")
 		}
 
-		// Redundant idx_links_userid dropped; new indexes created.
-		if _, exists, err := indexSQL(st.readDB, "idx_links_userid"); err != nil || exists {
-			t.Fatalf("expected idx_links_userid to be dropped (exists=%v, err=%v)", exists, err)
-		}
+		// idx_links_userid preserved and new indexes created.
 		for _, wantIdx := range []string{
+			"idx_links_userid",
 			"idx_logincodes_userid",
 			"idx_authcodes_username_authhash",
 			"idx_authcodes_userid_authhash",
@@ -1415,3 +1411,160 @@ func TestDeleteAuthCodesBatch(t *testing.T) {
 		t.Fatalf("bob's authcode unexpectedly affected: (%+v, %v)", ac, err)
 	}
 }
+
+func TestUpgradeLegacyDBNullColumnsAndNonCascadeFK(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "nulls-and-fk.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an imported legacy DB with nullable columns containing NULLs
+	// and a foreign key on authcodes that lacks ON DELETE CASCADE.
+	for _, stmt := range []string{
+		`CREATE TABLE user (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			username TEXT UNIQUE NOT NULL,
+			password_hash TEXT NOT NULL,
+			email TEXT,
+			lastlogin INTEGER DEFAULT 0,
+			lastactivity INTEGER DEFAULT 0,
+			lastip TEXT,
+			loginattempts INTEGER DEFAULT 0,
+			created INTEGER NOT NULL DEFAULT 0,
+			createdby TEXT,
+			resethash TEXT,
+			canreset INTEGER DEFAULT 0
+		)`,
+		`CREATE TABLE authcodes (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			userid INTEGER NOT NULL,
+			username TEXT,
+			authhash TEXT,
+			description TEXT,
+			lastused INTEGER,
+			created INTEGER,
+			createdby TEXT,
+			FOREIGN KEY (userid) REFERENCES user(id)
+		)`,
+		`CREATE TABLE links (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			linkid TEXT,
+			userid INTEGER NOT NULL,
+			lastvisit INTEGER,
+			lastcommenttime INTEGER,
+			lastcommentcount INTEGER,
+			firstvisit INTEGER,
+			lastcall TEXT,
+			developers TEXT,
+			UNIQUE(linkid, userid)
+		)`,
+		`CREATE TABLE logincodes (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			userid INTEGER NOT NULL,
+			authhash TEXT,
+			lastlogin INTEGER,
+			created INTEGER
+		)`,
+		`INSERT INTO user (id, username, password_hash, created) VALUES (1, 'alice', 'hash', 100)`,
+		`INSERT INTO authcodes (userid, username, authhash, description, lastused, created) VALUES (1, 'alice', 'abc123', NULL, NULL, NULL)`,
+		`INSERT INTO links (linkid, userid, lastvisit, lastcommenttime, lastcommentcount, firstvisit, lastcall, developers) VALUES ('link01', 1, NULL, NULL, NULL, NULL, NULL, NULL)`,
+		`INSERT INTO logincodes (userid, authhash, lastlogin, created) VALUES (1, 'tok123', NULL, NULL)`,
+	} {
+		if _, err := rawDB.Exec(stmt); err != nil {
+			rawDB.Close()
+			t.Fatalf("seed %q: %v", stmt, err)
+		}
+	}
+	rawDB.Close()
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open(legacy DB with NULLs and non-CASCADE FK) failed: %v", err)
+	}
+	defer st.Close()
+
+	// All rebuilt tables must now have ON DELETE CASCADE.
+	for _, tbl := range []string{"authcodes", "links", "logincodes"} {
+		ok, err := tableHasUserCascadeFK(st.writeDB, tbl)
+		if err != nil || !ok {
+			t.Fatalf("tableHasUserCascadeFK(%q) = (%v, %v), want (true, nil)", tbl, ok, err)
+		}
+	}
+
+	// Rows with NULLs survived with coalesced defaults.
+	links, err := st.ReadLinks(ctx, 1, []string{"link01"})
+	if err != nil || len(links) != 1 || links[0].LastCall != "" || links[0].LastVisit != 0 {
+		t.Fatalf("ReadLinks after NULL upgrade = (%+v, %v)", links, err)
+	}
+
+	// DeleteUserCascade succeeds because authcodes was rebuilt WITH ON DELETE CASCADE.
+	if err := st.DeleteUserCascade(ctx, 1); err != nil {
+		t.Fatalf("DeleteUserCascade after non-CASCADE FK rebuild failed: %v", err)
+	}
+}
+
+func TestV1ReopenSelfHealsDroppedIndexes(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "v1-heal.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid, err := st.CreateUser(ctx, "admin", "hash", "", 100, "test", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate manual tampering on an already-v1 DB: drop critical indexes.
+	for _, stmt := range []string{
+		`DROP INDEX idx_user_username_nocase`,
+		`DROP INDEX idx_authcodes_userid_authhash`,
+		`DROP INDEX idx_links_userid`,
+	} {
+		if _, err := st.writeDB.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st.Close()
+
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen v1 DB with dropped indexes failed: %v", err)
+	}
+	defer st2.Close()
+
+	if _, err := st2.CreateUser(ctx, "ADMIN", "hash2", "", 101, "test", ""); !IsUniqueViolation(err) {
+		t.Fatalf("expected NOCASE uniqueness restored on v1 reopen, err=%v", err)
+	}
+	if err := st2.InsertAuthCode(ctx, uid, "admin", "dup001", "phone", 100, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st2.InsertAuthCode(ctx, uid, "admin", "dup001", "dup", 101, "test"); !IsUniqueViolation(err) {
+		t.Fatalf("expected authcodes uniqueness restored on v1 reopen, err=%v", err)
+	}
+	if _, exists, err := indexSQL(st2.readDB, "idx_links_userid"); err != nil || !exists {
+		t.Fatalf("expected idx_links_userid restored on v1 reopen (exists=%v, err=%v)", exists, err)
+	}
+}
+
+func TestPlainFileNamedModeMemoryUsesDualPoolsAndJournalLimit(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "mode=memory.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open(mode=memory.db) failed: %v", err)
+	}
+	defer st.Close()
+
+	if st.readDB == st.writeDB {
+		t.Fatal("plain file named mode=memory.db should use separate read/write pools, not single-pool memory mode")
+	}
+
+	var limit int64
+	if err := st.writeDB.QueryRow(`PRAGMA journal_size_limit`).Scan(&limit); err != nil {
+		t.Fatal(err)
+	}
+	if limit != defaultJournalSizeLimit {
+		t.Fatalf("PRAGMA journal_size_limit = %d, want %d", limit, defaultJournalSizeLimit)
+	}
+}
+

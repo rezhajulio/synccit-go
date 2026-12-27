@@ -70,16 +70,17 @@ var tableStatements = []string{
 	)`,
 }
 
-// indexStatements defines all v1 indexes. Redundant `idx_links_userid` is
-// omitted because `idx_links_userid_lastvisit` and
-// `idx_links_userid_lastcommenttime` already cover `userid` as their leftmost
-// prefix.
+// indexStatements defines all v1 indexes.
+// `idx_links_userid` is kept deliberately: SQLite B-tree indexes implicitly
+// append rowid (`id`), so `WHERE userid = ? ORDER BY id LIMIT 100` uses it for
+// an ordered scan without a temp B-tree sort.
 var indexStatements = []string{
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_user_username_nocase ON user(username COLLATE NOCASE)`,
 	`CREATE INDEX IF NOT EXISTS idx_authcodes_authhash ON authcodes(authhash)`,
 	`CREATE INDEX IF NOT EXISTS idx_authcodes_userid ON authcodes(userid)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_authcodes_userid_authhash ON authcodes(userid, authhash)`,
 	`CREATE INDEX IF NOT EXISTS idx_authcodes_username_authhash ON authcodes(username COLLATE NOCASE, authhash)`,
+	`CREATE INDEX IF NOT EXISTS idx_links_userid ON links(userid)`,
 	`CREATE INDEX IF NOT EXISTS idx_links_userid_lastvisit ON links(userid, lastvisit)`,
 	`CREATE INDEX IF NOT EXISTS idx_links_userid_lastcommenttime ON links(userid, lastcommenttime)`,
 	`CREATE INDEX IF NOT EXISTS idx_logincodes_authhash ON logincodes(authhash)`,
@@ -108,7 +109,8 @@ var fkTableRebuildSpecs = []tableRebuildSpec{
 			FOREIGN KEY (userid) REFERENCES user(id) ON DELETE CASCADE
 		)`,
 		copyRows: `INSERT INTO authcodes_new (id, userid, username, authhash, description, lastused, created, createdby)
-			SELECT id, userid, username, authhash, description, lastused, created, createdby
+			SELECT id, userid, COALESCE(username, ''), COALESCE(authhash, ''), COALESCE(description, ''),
+			       COALESCE(lastused, 0), COALESCE(created, 0), createdby
 			FROM authcodes
 			WHERE userid IN (SELECT id FROM user)`,
 	},
@@ -128,7 +130,8 @@ var fkTableRebuildSpecs = []tableRebuildSpec{
 			FOREIGN KEY (userid) REFERENCES user(id) ON DELETE CASCADE
 		)`,
 		copyRows: `INSERT INTO links_new (id, linkid, userid, lastvisit, lastcommenttime, lastcommentcount, firstvisit, lastcall, developers)
-			SELECT id, linkid, userid, lastvisit, lastcommenttime, lastcommentcount, firstvisit, lastcall, developers
+			SELECT id, COALESCE(linkid, ''), userid, COALESCE(lastvisit, 0), COALESCE(lastcommenttime, 0),
+			       COALESCE(lastcommentcount, 0), COALESCE(firstvisit, 0), COALESCE(lastcall, ''), COALESCE(developers, '')
 			FROM links
 			WHERE userid IN (SELECT id FROM user)`,
 	},
@@ -143,7 +146,7 @@ var fkTableRebuildSpecs = []tableRebuildSpec{
 			FOREIGN KEY (userid) REFERENCES user(id) ON DELETE CASCADE
 		)`,
 		copyRows: `INSERT INTO logincodes_new (id, userid, authhash, lastlogin, created)
-			SELECT id, userid, authhash, lastlogin, created
+			SELECT id, userid, COALESCE(authhash, ''), COALESCE(lastlogin, 0), COALESCE(created, 0)
 			FROM logincodes
 			WHERE userid IN (SELECT id FROM user)`,
 	},
@@ -160,29 +163,34 @@ func indexSQL(db *sql.DB, name string) (sqlDef string, exists bool, err error) {
 	return sqlDef, true, nil
 }
 
-func tableHasForeignKey(db *sql.DB, name string) (bool, error) {
-	var sqlDef string
-	err := db.QueryRow(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = ?`, name).Scan(&sqlDef)
+// tableHasUserCascadeFK checks PRAGMA foreign_key_list(name) to verify the
+// table actually defines FOREIGN KEY (userid) REFERENCES user(id) ON DELETE CASCADE
+// rather than relying on fragile DDL substring matching.
+func tableHasUserCascadeFK(db *sql.DB, name string) (bool, error) {
+	rows, err := db.Query(`PRAGMA foreign_key_list(` + name + `)`)
 	if err != nil {
 		return false, err
 	}
-	return strings.Contains(strings.ToUpper(sqlDef), "REFERENCES"), nil
+	defer rows.Close()
+	for rows.Next() {
+		var id, seq int
+		var table, from, to, onUpdate, onDelete, match string
+		if err := rows.Scan(&id, &seq, &table, &from, &to, &onUpdate, &onDelete, &match); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(table, "user") &&
+			strings.EqualFold(from, "userid") &&
+			(to == "" || strings.EqualFold(to, "id")) &&
+			strings.EqualFold(onDelete, "CASCADE") {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
-// ensureCaseInsensitiveUserIndex creates a UNIQUE COLLATE NOCASE index on
-// user(username) so upgraded pre-existing databases enforce case-insensitive
-// uniqueness and can use the index for COLLATE NOCASE lookups. If colliding
-// case-variant usernames already exist, it fails with an actionable error
-// instead of silently allowing ambiguous lookups or deleting accounts.
-func ensureCaseInsensitiveUserIndex(db *sql.DB) error {
-	def, exists, err := indexSQL(db, "idx_user_username_nocase")
-	if err != nil {
-		return err
-	}
-	upper := strings.ToUpper(def)
-	if exists && strings.Contains(upper, "UNIQUE") && strings.Contains(upper, "NOCASE") {
-		return nil
-	}
+// checkCaseVariantUserDuplicates queries for pre-existing case-variant
+// duplicate usernames without modifying the database.
+func checkCaseVariantUserDuplicates(db *sql.DB) error {
 	rows, err := db.Query(`SELECT LOWER(username) FROM user GROUP BY LOWER(username) HAVING COUNT(*) > 1 ORDER BY LOWER(username) LIMIT 5`)
 	if err != nil {
 		return err
@@ -206,43 +214,7 @@ func ensureCaseInsensitiveUserIndex(db *sql.DB) error {
 	if len(dupes) > 0 {
 		return fmt.Errorf("cannot enforce case-insensitive usernames due to existing case-variant duplicate users: [%s]", strings.Join(dupes, ", "))
 	}
-	if exists {
-		if _, err := db.Exec(`DROP INDEX IF EXISTS idx_user_username_nocase`); err != nil {
-			return err
-		}
-	}
-	_, err = db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_user_username_nocase ON user(username COLLATE NOCASE)`)
-	return err
-}
-
-// ensureAuthCodesUniqueIndex deduplicates pre-existing duplicate
-// (userid, authhash) rows keeping the earliest row, then creates the unique
-// index on authcodes(userid, authhash).
-func ensureAuthCodesUniqueIndex(db *sql.DB) error {
-	def, exists, err := indexSQL(db, "idx_authcodes_userid_authhash")
-	if err != nil {
-		return err
-	}
-	if exists && strings.Contains(strings.ToUpper(def), "UNIQUE") {
-		return nil
-	}
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if exists {
-		if _, err := tx.Exec(`DROP INDEX IF EXISTS idx_authcodes_userid_authhash`); err != nil {
-			return err
-		}
-	}
-	if _, err := tx.Exec(`DELETE FROM authcodes WHERE id NOT IN (SELECT MIN(id) FROM authcodes GROUP BY userid, authhash)`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_authcodes_userid_authhash ON authcodes(userid, authhash)`); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return nil
 }
 
 func checkForeignKeys(db *sql.DB) error {
@@ -265,12 +237,28 @@ func checkForeignKeys(db *sql.DB) error {
 	return nil
 }
 
-func applyV1SchemaTx(db *sql.DB, rebuilds []tableRebuildSpec) error {
+func applyV1SchemaTx(db *sql.DB, rebuilds []tableRebuildSpec, dropUserIdx, dropAuthIdx, dedupeAuthCodes bool) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+
+	if dropUserIdx {
+		if _, err := tx.Exec(`DROP INDEX IF EXISTS idx_user_username_nocase`); err != nil {
+			return fmt.Errorf("drop non-conforming idx_user_username_nocase: %w", err)
+		}
+	}
+	if dropAuthIdx {
+		if _, err := tx.Exec(`DROP INDEX IF EXISTS idx_authcodes_userid_authhash`); err != nil {
+			return fmt.Errorf("drop non-conforming idx_authcodes_userid_authhash: %w", err)
+		}
+	}
+	if dedupeAuthCodes {
+		if _, err := tx.Exec(`DELETE FROM authcodes WHERE id NOT IN (SELECT MIN(id) FROM authcodes GROUP BY userid, authhash)`); err != nil {
+			return fmt.Errorf("dedupe authcodes: %w", err)
+		}
+	}
 
 	for _, spec := range rebuilds {
 		if _, err := tx.Exec(`DROP TABLE IF EXISTS ` + spec.name + `_new`); err != nil {
@@ -288,10 +276,6 @@ func applyV1SchemaTx(db *sql.DB, rebuilds []tableRebuildSpec) error {
 		if _, err := tx.Exec(`ALTER TABLE ` + spec.name + `_new RENAME TO ` + spec.name); err != nil {
 			return fmt.Errorf("rename %s_new: %w", spec.name, err)
 		}
-	}
-
-	if _, err := tx.Exec(`DROP INDEX IF EXISTS idx_links_userid`); err != nil {
-		return fmt.Errorf("drop redundant idx_links_userid: %w", err)
 	}
 
 	for _, stmt := range indexStatements {
@@ -326,24 +310,39 @@ func migrateV0ToV1(db *sql.DB) error {
 		}
 	}
 
-	// Preserve pre-existing upgrade invariants before any table rebuild.
-	if err := ensureCaseInsensitiveUserIndex(db); err != nil {
+	userIdxDef, userIdxExists, err := indexSQL(db, "idx_user_username_nocase")
+	if err != nil {
 		return err
 	}
-	if err := ensureAuthCodesUniqueIndex(db); err != nil {
+	userIdxUpper := strings.ToUpper(userIdxDef)
+	userIdxValid := userIdxExists && strings.Contains(userIdxUpper, "UNIQUE") && strings.Contains(userIdxUpper, "NOCASE")
+	if !userIdxValid {
+		// Check for case-variant collisions before modifying anything.
+		if err := checkCaseVariantUserDuplicates(db); err != nil {
+			return err
+		}
+	}
+
+	authIdxDef, authIdxExists, err := indexSQL(db, "idx_authcodes_userid_authhash")
+	if err != nil {
 		return err
 	}
+	authIdxValid := authIdxExists && strings.Contains(strings.ToUpper(authIdxDef), "UNIQUE")
 
 	var rebuilds []tableRebuildSpec
 	for _, spec := range fkTableRebuildSpecs {
-		hasFK, err := tableHasForeignKey(db, spec.name)
+		hasFK, err := tableHasUserCascadeFK(db, spec.name)
 		if err != nil {
-			return fmt.Errorf("inspect %s schema: %w", spec.name, err)
+			return fmt.Errorf("inspect %s foreign keys: %w", spec.name, err)
 		}
 		if !hasFK {
 			rebuilds = append(rebuilds, spec)
 		}
 	}
+
+	dropUserIdx := userIdxExists && !userIdxValid
+	dropAuthIdx := authIdxExists && !authIdxValid
+	dedupeAuthCodes := !authIdxValid
 
 	if len(rebuilds) > 0 {
 		if _, err := db.Exec(`PRAGMA foreign_keys=OFF`); err != nil {
@@ -356,7 +355,7 @@ func migrateV0ToV1(db *sql.DB) error {
 			}
 		}()
 
-		if err := applyV1SchemaTx(db, rebuilds); err != nil {
+		if err := applyV1SchemaTx(db, rebuilds, dropUserIdx, dropAuthIdx, dedupeAuthCodes); err != nil {
 			return err
 		}
 
@@ -365,7 +364,7 @@ func migrateV0ToV1(db *sql.DB) error {
 		}
 		fkRestored = true
 	} else {
-		if err := applyV1SchemaTx(db, nil); err != nil {
+		if err := applyV1SchemaTx(db, nil, dropUserIdx, dropAuthIdx, dedupeAuthCodes); err != nil {
 			return err
 		}
 	}
@@ -378,6 +377,38 @@ func migrateV0ToV1(db *sql.DB) error {
 		return fmt.Errorf("set user_version: %w", err)
 	}
 	return nil
+}
+
+// ensureV1Indexes performs a lightweight startup check on already-v1 databases
+// so critical unique/query indexes are recreated if manually dropped.
+func ensureV1Indexes(db *sql.DB) error {
+	userDef, userExists, err := indexSQL(db, "idx_user_username_nocase")
+	if err != nil {
+		return err
+	}
+	userUpper := strings.ToUpper(userDef)
+	userValid := userExists && strings.Contains(userUpper, "UNIQUE") && strings.Contains(userUpper, "NOCASE")
+
+	authDef, authExists, err := indexSQL(db, "idx_authcodes_userid_authhash")
+	if err != nil {
+		return err
+	}
+	authValid := authExists && strings.Contains(strings.ToUpper(authDef), "UNIQUE")
+
+	_, linksIdxExists, err := indexSQL(db, "idx_links_userid")
+	if err != nil {
+		return err
+	}
+	if userValid && authValid && linksIdxExists {
+		return nil
+	}
+
+	if !userValid {
+		if err := checkCaseVariantUserDuplicates(db); err != nil {
+			return err
+		}
+	}
+	return applyV1SchemaTx(db, nil, userExists && !userValid, authExists && !authValid, !authValid)
 }
 
 // runMigrations brings the database schema up to currentSchemaVersion.
@@ -393,7 +424,7 @@ func runMigrations(db *sql.DB) error {
 		return fmt.Errorf("invalid database schema version %d", version)
 	}
 	if version == currentSchemaVersion {
-		return nil
+		return ensureV1Indexes(db)
 	}
 	if version == 0 {
 		if err := migrateV0ToV1(db); err != nil {
