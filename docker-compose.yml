@@ -4,8 +4,14 @@ services:
     ports:
       - "8080:8080"
     volumes:
-      - ./data:/data
+      - synccit-data:/data
+      # To use a host bind mount instead, create and chown the directory first
+      # (`mkdir -p ./data && chown 1000:1000 ./data`), then replace the line above with:
+      # - ./data:/data
     environment:
       SYNCCIT_DB: /data/synccit.db
       # SYNCCIT_ALLOW_REGISTRATION: "true"  # default: locked, use the CLI
     restart: unless-stopped
+
+volumes:
+  synccit-data:

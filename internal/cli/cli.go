@@ -8,13 +8,16 @@ package cli
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/term"
@@ -29,9 +32,9 @@ const usageText = `synccit-go — Go + SQLite port of synccit (syncs your reddit
 
 Usage:
   synccit [serve] [--db <path>] [--addr <addr>] [--allow-registration]
-  synccit user add <username> [--email <email>] [--password <pw>]
+  synccit user add <username> [--email <email>] [--password <pw> | --password-stdin]
   synccit user list
-  synccit user passwd <username> [--password <pw>]
+  synccit user passwd <username> [--password <pw> | --password-stdin]
   synccit user delete <username>
   synccit device add <username> "<device name>"
   synccit device list <username>
@@ -67,6 +70,9 @@ func Run(args []string, in io.Reader, out, errOut io.Writer) int {
 		fmt.Fprint(out, usageText)
 		return 0
 	default:
+		if strings.HasPrefix(args[0], "-") {
+			return runServe(args, out, errOut)
+		}
 		fmt.Fprintf(errOut, "unknown command: %s\n\n%s", args[0], usageText)
 		return 2
 	}
@@ -84,6 +90,10 @@ func runServe(args []string, out, errOut io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(errOut, "unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
 	cfg.DBPath = *dbPath
 	cfg.Addr = *addr
 	cfg.AllowRegistration = *allowReg
@@ -99,24 +109,61 @@ func runServe(args []string, out, errOut io.Writer) int {
 		Addr:              cfg.Addr,
 		Handler:           api.NewServer(st, cfg.AllowRegistration).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 	fmt.Fprintf(errOut, "synccit listening on %s (db %s, registration %s)\n",
 		cfg.Addr, cfg.DBPath, map[bool]string{true: "open", false: "locked (CLI only)"}[cfg.AllowRegistration])
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		fmt.Fprintf(errOut, "serve: %v\n", err)
-		return 1
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- server.ListenAndServe()
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			fmt.Fprintf(errOut, "serve: %v\n", err)
+			return 1
+		}
+		return 0
+	case <-ctx.Done():
+		stop()
+		fmt.Fprintln(errOut, "shutting down...")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			_ = server.Close()
+			fmt.Fprintf(errOut, "shutdown: %v\n", err)
+			return 1
+		}
+		if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
+			fmt.Fprintf(errOut, "serve: %v\n", err)
+			return 1
+		}
+		return 0
 	}
-	return 0
 }
 
 // ---- flag helpers ----
 
 // splitArgs separates --flag value / --flag=value / boolean --flag arguments
 // from positional arguments, so subcommand flags may appear anywhere.
-func splitArgs(args []string, valueFlags map[string]*string, boolFlags map[string]*bool) []string {
+// It returns positional arguments, a map of explicitly set flag names, and an
+// error for unknown flags, missing flag values, or invalid boolean values.
+func splitArgs(args []string, valueFlags map[string]*string, boolFlags map[string]*bool) ([]string, map[string]bool, error) {
 	var positionals []string
+	set := make(map[string]bool)
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		if a == "--" {
+			positionals = append(positionals, args[i+1:]...)
+			break
+		}
 		if !strings.HasPrefix(a, "--") {
 			positionals = append(positionals, a)
 			continue
@@ -126,32 +173,43 @@ func splitArgs(args []string, valueFlags map[string]*string, boolFlags map[strin
 			key, val := name[:eq], name[eq+1:]
 			if dst, ok := valueFlags[key]; ok {
 				*dst = val
+				set[key] = true
 			} else if dst, ok := boolFlags[key]; ok {
-				*dst = val == "true" || val == "1"
+				switch val {
+				case "true", "1":
+					*dst = true
+				case "false", "0":
+					*dst = false
+				default:
+					return nil, nil, fmt.Errorf("invalid boolean value for --%s: %q", key, val)
+				}
+				set[key] = true
+			} else {
+				return nil, nil, fmt.Errorf("unknown flag: --%s", key)
 			}
 			continue
 		}
 		if dst, ok := valueFlags[name]; ok {
-			if i+1 < len(args) {
-				i++
-				*dst = args[i]
+			if i+1 >= len(args) {
+				return nil, nil, fmt.Errorf("flag requires a value: --%s", name)
 			}
+			i++
+			*dst = args[i]
+			set[name] = true
 			continue
 		}
 		if dst, ok := boolFlags[name]; ok {
 			*dst = true
+			set[name] = true
 			continue
 		}
-		positionals = append(positionals, a)
+		return nil, nil, fmt.Errorf("unknown flag: --%s", name)
 	}
-	return positionals
+	return positionals, set, nil
 }
 
 func openStore(errOut io.Writer) *store.Store {
 	cfg := config.FromEnv()
-	if v := os.Getenv("SYNCCIT_DB"); v != "" {
-		cfg.DBPath = v
-	}
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {
 		fmt.Fprintf(errOut, "open database: %v\n", err)
@@ -160,12 +218,27 @@ func openStore(errOut io.Writer) *store.Store {
 	return st
 }
 
-// promptPassword returns the --password flag value when set; otherwise it
+// promptPassword returns the --password flag value when flagSet is true; when
+// fromStdin is true it reads one line from in without prompting; otherwise it
 // prompts. On a terminal it uses term.ReadPassword (with a confirmation
 // prompt when confirm is true); on a pipe it reads one line from in.
-func promptPassword(in io.Reader, out io.Writer, flagValue string, confirm bool) (string, error) {
-	if flagValue != "" {
+func promptPassword(in io.Reader, out io.Writer, flagValue string, flagSet, fromStdin, confirm bool) (string, error) {
+	if flagSet && fromStdin {
+		return "", errors.New("cannot use both --password and --password-stdin")
+	}
+	if flagSet {
 		return flagValue, nil
+	}
+	if fromStdin {
+		reader := bufio.NewReader(in)
+		line, err := reader.ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return "", err
+		}
+		if err != nil && line == "" {
+			return "", err
+		}
+		return strings.TrimRight(line, "\r\n"), nil
 	}
 	if f, ok := in.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
 		fmt.Fprint(out, "Password: ")
@@ -190,6 +263,9 @@ func promptPassword(in io.Reader, out io.Writer, flagValue string, confirm bool)
 	fmt.Fprint(out, "Password: ")
 	reader := bufio.NewReader(in)
 	line, err := reader.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
 	if err != nil && line == "" {
 		return "", err
 	}
@@ -209,15 +285,45 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 	switch sub {
 	case "add":
 		var email, password string
-		pos := splitArgs(rest,
+		var passwordStdin bool
+		pos, set, err := splitArgs(rest,
 			map[string]*string{"email": &email, "password": &password},
-			nil)
-		if len(pos) < 1 {
-			fmt.Fprintln(errOut, "usage: synccit user add <username> [--email <email>] [--password <pw>]")
+			map[string]*bool{"password-stdin": &passwordStdin})
+		if err != nil {
+			fmt.Fprintln(errOut, err)
+			return 2
+		}
+		if len(pos) != 1 {
+			fmt.Fprintln(errOut, "usage: synccit user add <username> [--email <email>] [--password <pw> | --password-stdin]")
 			return 2
 		}
 		username := pos[0]
-		pw, err := promptPassword(in, errOut, password, true)
+		var st *store.Store
+		defer func() {
+			if st != nil {
+				st.Close()
+			}
+		}()
+		if !set["password"] && !passwordStdin {
+			if msg := auth.ValidateAccount(username, "placeholder", email); msg != "" {
+				fmt.Fprintln(errOut, msg)
+				return 1
+			}
+			st = openStore(errOut)
+			if st == nil {
+				return 1
+			}
+			_, err := st.GetUserByUsername(username)
+			if err == nil {
+				fmt.Fprintln(errOut, "username already exists")
+				return 1
+			}
+			if !errors.Is(err, store.ErrNotFound) {
+				fmt.Fprintf(errOut, "lookup user: %v\n", err)
+				return 1
+			}
+		}
+		pw, err := promptPassword(in, errOut, password, set["password"], passwordStdin, true)
 		if err != nil {
 			fmt.Fprintf(errOut, "password: %v\n", err)
 			return 1
@@ -226,14 +332,20 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 			fmt.Fprintln(errOut, msg)
 			return 1
 		}
-		st := openStore(errOut)
 		if st == nil {
-			return 1
-		}
-		defer st.Close()
-		if _, err := st.GetUserByUsername(username); err == nil {
-			fmt.Fprintln(errOut, "username already exists")
-			return 1
+			st = openStore(errOut)
+			if st == nil {
+				return 1
+			}
+			_, err := st.GetUserByUsername(username)
+			if err == nil {
+				fmt.Fprintln(errOut, "username already exists")
+				return 1
+			}
+			if !errors.Is(err, store.ErrNotFound) {
+				fmt.Fprintf(errOut, "lookup user: %v\n", err)
+				return 1
+			}
 		}
 		hash, err := auth.HashPassword(pw)
 		if err != nil {
@@ -271,9 +383,16 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 
 	case "passwd":
 		var password string
-		pos := splitArgs(rest, map[string]*string{"password": &password}, nil)
-		if len(pos) < 1 {
-			fmt.Fprintln(errOut, "usage: synccit user passwd <username> [--password <pw>]")
+		var passwordStdin bool
+		pos, set, err := splitArgs(rest,
+			map[string]*string{"password": &password},
+			map[string]*bool{"password-stdin": &passwordStdin})
+		if err != nil {
+			fmt.Fprintln(errOut, err)
+			return 2
+		}
+		if len(pos) != 1 {
+			fmt.Fprintln(errOut, "usage: synccit user passwd <username> [--password <pw> | --password-stdin]")
 			return 2
 		}
 		username := pos[0]
@@ -291,7 +410,7 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "lookup user: %v\n", err)
 			return 1
 		}
-		pw, err := promptPassword(in, errOut, password, true)
+		pw, err := promptPassword(in, errOut, password, set["password"], passwordStdin, true)
 		if err != nil {
 			fmt.Fprintf(errOut, "password: %v\n", err)
 			return 1
@@ -307,6 +426,10 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 		}
 		if err := st.UpdatePasswordHash(u.ID, hash); err != nil {
 			fmt.Fprintf(errOut, "update password: %v\n", err)
+			return 1
+		}
+		if err := st.DeleteLoginCodesByUserID(u.ID); err != nil {
+			fmt.Fprintf(errOut, "revoke login tokens: %v\n", err)
 			return 1
 		}
 		fmt.Fprintf(out, "password updated for %s\n", username)
@@ -375,12 +498,24 @@ func runDevice(args []string, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "lookup user: %v\n", err)
 			return 1
 		}
-		code, err := auth.GenerateAuthCode()
-		if err != nil {
-			fmt.Fprintf(errOut, "generate code: %v\n", err)
-			return 1
+		const maxAuthCodeAttempts = 5
+		var code string
+		for attempt := 0; attempt < maxAuthCodeAttempts; attempt++ {
+			code, err = auth.GenerateAuthCode()
+			if err != nil {
+				fmt.Fprintf(errOut, "generate code: %v\n", err)
+				return 1
+			}
+			err = st.InsertAuthCode(u.ID, u.Username, code, deviceName, time.Now().Unix(), "cli")
+			if err == nil {
+				break
+			}
+			if !store.IsUniqueViolation(err) {
+				fmt.Fprintf(errOut, "add device: %v\n", err)
+				return 1
+			}
 		}
-		if err := st.InsertAuthCode(u.ID, u.Username, code, deviceName, time.Now().Unix(), "cli"); err != nil {
+		if err != nil {
 			fmt.Fprintf(errOut, "add device: %v\n", err)
 			return 1
 		}
@@ -398,8 +533,12 @@ func runDevice(args []string, out, errOut io.Writer) int {
 			return 1
 		}
 		defer st.Close()
-		if _, err := st.GetUserByUsername(username); errors.Is(err, store.ErrNotFound) {
-			fmt.Fprintln(errOut, "user not found")
+		if _, err := st.GetUserByUsername(username); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				fmt.Fprintln(errOut, "user not found")
+			} else {
+				fmt.Fprintf(errOut, "lookup user: %v\n", err)
+			}
 			return 1
 		}
 		codes, err := st.ListAuthCodesByUsername(username)

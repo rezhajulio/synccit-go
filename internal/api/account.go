@@ -36,7 +36,7 @@ func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
 		s.createAccount(w, r, req, f)
 		return
 	case "login":
-		s.accountLogin(w, req, f)
+		s.accountLogin(w, r, req, f)
 		return
 	}
 
@@ -52,6 +52,10 @@ func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
 
 	switch req.Mode {
 	case "delete":
+		if len(req.Devices) > maxDevicesPerRequest {
+			writeError(w, f, "too many devices")
+			return
+		}
 		for _, code := range req.Devices {
 			// The original ignores per-row success/failure here.
 			_, _ = s.store.DeleteAuthCode(userID, req.Username, code)
@@ -74,6 +78,10 @@ func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
 		}
 		writeDevices(w, f, codes)
 	case "addauth":
+		if len(req.Device) > maxDeviceLen {
+			writeError(w, f, "device name too long")
+			return
+		}
 		// Account-API addauth is authorized by the login token; no password.
 		code, err := s.addAuthCode(userID, req.Username, req.Device, req.Dev)
 		if err != nil {
@@ -88,7 +96,11 @@ func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
 
 // accountLogin implements mode=login: verify username+password and mint a
 // login token stored in logincodes.
-func (s *Server) accountLogin(w http.ResponseWriter, req *requestData, f format) {
+func (s *Server) accountLogin(w http.ResponseWriter, r *http.Request, req *requestData, f format) {
+	if !s.allowAuthAttempt(r, req.Username) {
+		writeErrorStatus(w, http.StatusTooManyRequests, f, "too many requests")
+		return
+	}
 	u, err := s.store.GetUserByUsername(req.Username)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, f, "user not found")
@@ -98,7 +110,12 @@ func (s *Server) accountLogin(w http.ResponseWriter, req *requestData, f format)
 		writeError(w, f, "database error")
 		return
 	}
-	if !s.verifyPassword(u, req.Password) {
+	matched, canceled := s.verifyPassword(r.Context(), u, req.Password)
+	if canceled {
+		writeErrorStatus(w, http.StatusServiceUnavailable, f, "request canceled")
+		return
+	}
+	if !matched {
 		writeError(w, f, "username or password incorrect")
 		return
 	}
@@ -209,7 +226,10 @@ type appJSON struct {
 // handleApps implements apps.php: JSON only, optional platform filter taken
 // from the `data` POST field.
 func (s *Server) handleApps(w http.ResponseWriter, r *http.Request) {
-	_ = r.ParseForm()
+	if err := parseFormRequest(w, r); err != nil {
+		writeFormParseError(w, formatJSON, err)
+		return
+	}
 	platform := ""
 	if data := r.PostForm.Get("data"); data != "" {
 		var payload struct {

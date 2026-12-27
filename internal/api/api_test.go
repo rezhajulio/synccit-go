@@ -4,13 +4,19 @@
 package api
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"github.com/rezhajulio/synccit-go/internal/auth"
 	"github.com/rezhajulio/synccit-go/internal/store"
@@ -515,3 +521,523 @@ func TestLegacyPasswordUpgrade(t *testing.T) {
 		t.Fatalf("legacy wrong pw = %+v", got)
 	}
 }
+
+func TestDuplicateLinksKeepMaxCommentCount(t *testing.T) {
+	st, h := newTestHandler(t, false)
+	uid := createUser(t, st, "james", "password123")
+	if err := st.InsertAuthCode(uid, "james", "9m89x0", "browser", 1000, "test"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Deterministic insertion order + max CommentCount in buildUpdates.
+	batch := buildUpdates([]linkInput{
+		{ID: "dup001", CommentsPresent: true, Comments: 150},
+		{ID: "dup002", CommentsPresent: true, Comments: 50},
+		{ID: "dup001", CommentsPresent: true, Comments: 40},
+		{ID: "dup002", CommentsPresent: true, Comments: 200},
+	})
+	sl := batch.slice()
+	if len(sl) != 2 || sl[0].LinkID != "dup001" || sl[0].CommentCount != 150 || sl[1].LinkID != "dup002" || sl[1].CommentCount != 200 {
+		t.Fatalf("buildUpdates = %+v, want dup001=150, dup002=200 in insertion order", sl)
+	}
+
+	// JSON endpoint: higher count followed by lower count keeps higher count.
+	rec := postJSON(t, h, "/api.php", `{"username":"james","auth":"9m89x0","mode":"update","links":[
+		{"id":"dup101","comments":150},
+		{"id":"dup101","comments":42},
+		{"id":"dup102","comments":10},
+		{"id":"dup102","comments":99}
+	]}`)
+	if got := decodeResp(t, rec); got.Success != "2 links updated" {
+		t.Fatalf("json duplicate update = %+v", got)
+	}
+	items := decodeRead(t, postJSON(t, h, "/api.php",
+		`{"username":"james","auth":"9m89x0","mode":"read","links":[{"id":"dup101"},{"id":"dup102"}]}`))
+	byID := map[string]readItem{}
+	for _, it := range items {
+		byID[it.ID] = it
+	}
+	if byID["dup101"].Comments != "150" || byID["dup102"].Comments != "99" {
+		t.Fatalf("json duplicate read = %+v, want dup101=150 dup102=99", byID)
+	}
+
+	// Plaintext endpoint: higher count followed by lower count keeps higher count.
+	rec = post(t, h, "/api.php", url.Values{
+		"username": {"james"}, "auth": {"9m89x0"}, "mode": {"update"},
+		"comments": {"dup201:300,dup201:12,dup202:5,dup202:77"},
+	})
+	if rec.Body.String() != "success: 2 links updated" {
+		t.Fatalf("plaintext duplicate update = %q", rec.Body.String())
+	}
+	items = decodeRead(t, postJSON(t, h, "/api.php",
+		`{"username":"james","auth":"9m89x0","mode":"read","links":[{"id":"dup201"},{"id":"dup202"}]}`))
+	byID = map[string]readItem{}
+	for _, it := range items {
+		byID[it.ID] = it
+	}
+	if byID["dup201"].Comments != "300" || byID["dup202"].Comments != "77" {
+		t.Fatalf("plaintext duplicate read = %+v, want dup201=300 dup202=77", byID)
+	}
+}
+
+func TestEmptyAndNonNumericComments(t *testing.T) {
+	st, h := newTestHandler(t, false)
+	uid := createUser(t, st, "james", "password123")
+	_ = st.InsertAuthCode(uid, "james", "9m89x0", "browser", 1000, "test")
+
+	// JSON: empty/whitespace/non-numeric/null/bool/-1 must NOT set lastcommenttime;
+	// explicit 0 MUST set lastcommenttime.
+	rec := postJSON(t, h, "/api.php", `{"username":"james","auth":"9m89x0","mode":"update","links":[
+		{"id":"jsn001","comments":""},
+		{"id":"jsn002","comments":"abc"},
+		{"id":"jsn003","comments":"   "},
+		{"id":"jsn004","comments":null},
+		{"id":"jsn005","comments":true},
+		{"id":"jsn006","comments":"-1"},
+		{"id":"jsn007","comments":0}
+	]}`)
+	if got := decodeResp(t, rec); got.Success != "7 links updated" {
+		t.Fatalf("json update = %+v", got)
+	}
+	items := decodeRead(t, postJSON(t, h, "/api.php", `{"username":"james","auth":"9m89x0","mode":"read","links":[
+		{"id":"jsn001"},{"id":"jsn002"},{"id":"jsn003"},{"id":"jsn004"},{"id":"jsn005"},{"id":"jsn006"},{"id":"jsn007"}
+	]}`))
+	byID := map[string]readItem{}
+	for _, it := range items {
+		byID[it.ID] = it
+	}
+	for _, id := range []string{"jsn001", "jsn002", "jsn003", "jsn004", "jsn005", "jsn006"} {
+		it := byID[id]
+		if it.LastVisit == "0" || it.Comments != "0" || it.CommentVisit != "0" {
+			t.Errorf("JSON %s corrupted comment state: %+v", id, it)
+		}
+	}
+	if it := byID["jsn007"]; it.LastVisit != "0" || it.Comments != "0" || it.CommentVisit == "0" {
+		t.Errorf("JSON jsn007 (explicit 0) wrong: %+v", it)
+	}
+
+	// XML: empty or non-numeric <comments> must NOT set lastcommenttime.
+	xmlPayload := `<?xml version="1.0"?><synccit><username>james</username><auth>9m89x0</auth><mode>update</mode><links>
+		<link><id>xml001</id><comments></comments></link>
+		<link><id>xml002</id><comments>notanumber</comments></link>
+		<link><id>xml003</id><comments>0</comments></link>
+	</links></synccit>`
+	rec = post(t, h, "/api.php", url.Values{"data": {xmlPayload}, "type": {"xml"}})
+	if !strings.Contains(rec.Body.String(), "<success>3 links updated</success>") {
+		t.Fatalf("xml update = %q", rec.Body.String())
+	}
+	items = decodeRead(t, postJSON(t, h, "/api.php",
+		`{"username":"james","auth":"9m89x0","mode":"read","links":[{"id":"xml001"},{"id":"xml002"},{"id":"xml003"}]}`))
+	byID = map[string]readItem{}
+	for _, it := range items {
+		byID[it.ID] = it
+	}
+	for _, id := range []string{"xml001", "xml002"} {
+		it := byID[id]
+		if it.LastVisit == "0" || it.Comments != "0" || it.CommentVisit != "0" {
+			t.Errorf("XML %s corrupted comment state: %+v", id, it)
+		}
+	}
+	if it := byID["xml003"]; it.LastVisit != "0" || it.Comments != "0" || it.CommentVisit == "0" {
+		t.Errorf("XML xml003 (explicit 0) wrong: %+v", it)
+	}
+
+	// Plaintext: non-numeric or negative comments must be skipped.
+	rec = post(t, h, "/api.php", url.Values{
+		"username": {"james"}, "auth": {"9m89x0"}, "mode": {"update"},
+		"links": {"pln001"}, "comments": {"pln001:bad,pln002:nope,pln003:-5"},
+	})
+	if rec.Body.String() != "success: 1 links updated" {
+		t.Fatalf("plaintext bad comments = %q", rec.Body.String())
+	}
+	items = decodeRead(t, postJSON(t, h, "/api.php",
+		`{"username":"james","auth":"9m89x0","mode":"read","links":[{"id":"pln001"},{"id":"pln002"},{"id":"pln003"}]}`))
+	if len(items) != 1 || items[0].ID != "pln001" || items[0].LastVisit == "0" || items[0].CommentVisit != "0" {
+		t.Fatalf("plaintext bad comments read = %+v", items)
+	}
+}
+
+func TestMarshalJSONInvalidUTF8(t *testing.T) {
+	raw := marshalJSON(map[string]string{"id": "bad\xff\xfeutf8"})
+	if raw == "" {
+		t.Fatal("marshalJSON returned empty string on invalid UTF-8")
+	}
+	var out map[string]string
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		t.Fatalf("marshalJSON output %q is not valid JSON: %v", raw, err)
+	}
+	if !strings.Contains(out["id"], "\ufffd") {
+		t.Fatalf("expected U+FFFD replacement in %q", out["id"])
+	}
+}
+
+func TestCORSAndOptionsPreflight(t *testing.T) {
+	_, h := newTestHandler(t, false)
+
+	checkCORS := func(t *testing.T, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
+			t.Errorf("Access-Control-Allow-Origin = %q, want *", got)
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Methods"); got != "POST, OPTIONS" {
+			t.Errorf("Access-Control-Allow-Methods = %q, want POST, OPTIONS", got)
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Headers"); got != "Content-Type" {
+			t.Errorf("Access-Control-Allow-Headers = %q, want Content-Type", got)
+		}
+		if got := rec.Header().Get("Access-Control-Expose-Headers"); got != "X-API, X-Revision, X-Success, X-Error" {
+			t.Errorf("Access-Control-Expose-Headers = %q", got)
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodOptions, "/api.php", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("OPTIONS status = %d, want 204", rec.Code)
+	}
+	checkCORS(t, rec)
+
+	rec = post(t, h, "/api.php", url.Values{})
+	checkCORS(t, rec)
+}
+
+func TestMultipartFormDataAndBodyLimit(t *testing.T) {
+	st, h := newTestHandler(t, false)
+	uid := createUser(t, st, "james", "password123")
+	_ = st.InsertAuthCode(uid, "james", "9m89x0", "browser", 1000, "test")
+	_ = st.InsertApp("Android App", "for android", "https://example.com/android", "android")
+
+	makeMultipart := func(t *testing.T, fields map[string]string) (*bytes.Buffer, string) {
+		t.Helper()
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		for k, v := range fields {
+			if err := mw.WriteField(k, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := mw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return &buf, mw.FormDataContentType()
+	}
+
+	// Valid multipart/form-data request to /api.php.
+	body, ct := makeMultipart(t, map[string]string{
+		"data": `{"username":"james","auth":"9m89x0","mode":"update","links":[{"id":"mp0001"}]}`,
+		"type": "json",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api.php", body)
+	req.Header.Set("Content-Type", ct)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("multipart /api.php status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if got := decodeResp(t, rec); got.Success != "1 links updated" {
+		t.Fatalf("multipart /api.php resp = %+v", got)
+	}
+
+	// Valid multipart/form-data request to /api/apps.php.
+	body, ct = makeMultipart(t, map[string]string{"data": `{"platform":"android"}`})
+	req = httptest.NewRequest(http.MethodPost, "/api/apps.php", body)
+	req.Header.Set("Content-Type", ct)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Android App") {
+		t.Fatalf("multipart /api/apps.php = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Oversized urlencoded body (> 2 MiB) -> 413 on /api.php.
+	big := "data=" + strings.Repeat("a", maxRequestBodyBytes+1024)
+	req = httptest.NewRequest(http.MethodPost, "/api.php", strings.NewReader(big))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized urlencoded status = %d, want 413 (body=%q)", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("X-Error") != "request too large" {
+		t.Fatalf("oversized X-Error = %q", rec.Header().Get("X-Error"))
+	}
+
+	// Oversized multipart body (> 2 MiB) -> 413 on /api.php.
+	body, ct = makeMultipart(t, map[string]string{"data": strings.Repeat("b", maxRequestBodyBytes+1024)})
+	req = httptest.NewRequest(http.MethodPost, "/api.php", body)
+	req.Header.Set("Content-Type", ct)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized multipart status = %d, want 413 (body=%q)", rec.Code, rec.Body.String())
+	}
+
+	// Oversized body (> 2 MiB) -> 413 on /api/apps.php.
+	req = httptest.NewRequest(http.MethodPost, "/api/apps.php", strings.NewReader(big))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized /api/apps.php status = %d, want 413 (body=%q)", rec.Code, rec.Body.String())
+	}
+	if got := decodeResp(t, rec); got.Error != "request too large" {
+		t.Fatalf("oversized /api/apps.php resp = %+v", got)
+	}
+
+	// Malformed multipart header -> 400.
+	req = httptest.NewRequest(http.MethodPost, "/api.php", strings.NewReader("garbage"))
+	req.Header.Set("Content-Type", "multipart/form-data")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("malformed multipart status = %d, want 400 (body=%q)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPlaintextUpdateEmptyLinksAndReadEmptyLinks(t *testing.T) {
+	st, h := newTestHandler(t, false)
+	uid := createUser(t, st, "james", "password123")
+	_ = st.InsertAuthCode(uid, "james", "9m89x0", "browser", 1000, "test")
+
+	// Update with only comments (no links param).
+	rec := post(t, h, "/api.php", url.Values{
+		"username": {"james"}, "auth": {"9m89x0"}, "mode": {"update"},
+		"comments": {"222222:42"},
+	})
+	if rec.Body.String() != "success: 1 links updated" {
+		t.Fatalf("plaintext comments-only update = %q, want 'success: 1 links updated'", rec.Body.String())
+	}
+
+	// Update with empty links param and empty comment link ID skipped.
+	rec = post(t, h, "/api.php", url.Values{
+		"username": {"james"}, "auth": {"9m89x0"}, "mode": {"update"},
+		"links": {""}, "comments": {":10,333333:55"},
+	})
+	if rec.Body.String() != "success: 1 links updated" {
+		t.Fatalf("plaintext empty links + empty comment id = %q", rec.Body.String())
+	}
+
+	// Read with omitted/empty/comma-only links returns "no links requested".
+	for _, linksVal := range []string{"", ","} {
+		rec = post(t, h, "/api.php", url.Values{
+			"username": {"james"}, "auth": {"9m89x0"}, "mode": {"read"},
+			"links": {linksVal},
+		})
+		if rec.Body.String() != "error: no links requested" {
+			t.Fatalf("plaintext read links=%q -> %q, want 'error: no links requested'", linksVal, rec.Body.String())
+		}
+	}
+}
+
+func TestXMLAutoDetectWhitespaceAndBOM(t *testing.T) {
+	st, h := newTestHandler(t, false)
+	uid := createUser(t, st, "james", "password123")
+	_ = st.InsertAuthCode(uid, "james", "9m89x0", "browser", 1000, "test")
+
+	xmlWithBOM := "\xef\xbb\xbf \n\t <?xml version=\"1.0\"?>\n" +
+		`<synccit><username>james</username><auth>9m89x0</auth><mode>update</mode>` +
+		`<links><link><id>bom001</id></link></links></synccit>`
+	rec := post(t, h, "/api.php", url.Values{"data": {xmlWithBOM}})
+	if ct := rec.Header().Get("Content-Type"); ct != "application/rss+xml" {
+		t.Fatalf("BOM XML content-type = %q, want application/rss+xml (body=%q)", ct, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "<success>1 links updated</success>") {
+		t.Fatalf("BOM XML body = %q", rec.Body.String())
+	}
+}
+
+func TestAuthRateLimitingAndPWSem(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	uid := createUser(t, st, "james", "password123")
+	if err := st.InsertAuthCode(uid, "james", "9m89x0", "browser", 1000, "test"); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(st, false)
+	h := srv.Handler()
+
+	// Send defaultAuthRateLimit (30) failed auth attempts from the same IP.
+	// Use a nonexistent user so Argon2id is not invoked 30 times in the test.
+	for i := range defaultAuthRateLimit {
+		rec := postJSON(t, h, "/api.php", `{"username":"ghost","auth":"wrong","mode":"read","links":[{"id":"111111"}]}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("attempt %d: status = %d, want 200", i+1, rec.Code)
+		}
+	}
+
+	// 31st failed auth attempt from the same IP hits 429 (even for a real user,
+	// without executing Argon2id).
+	rec := postJSON(t, h, "/api.php", `{"username":"james","auth":"wrong","mode":"read","links":[{"id":"111111"}]}`)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("31st attempt status = %d, want 429 (body=%q)", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("X-Error") != "too many requests" {
+		t.Fatalf("429 X-Error = %q", rec.Header().Get("X-Error"))
+	}
+	if got := decodeResp(t, rec); got.Error != "too many requests" {
+		t.Fatalf("429 body = %+v", got)
+	}
+
+	// Valid device auth code MUST still work from the same IP.
+	rec = postJSON(t, h, "/api.php", `{"username":"james","auth":"9m89x0","mode":"update","links":[{"id":"ok0001"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid device code status = %d, want 200", rec.Code)
+	}
+	if got := decodeResp(t, rec); got.Success != "1 links updated" {
+		t.Fatalf("valid device code resp = %+v", got)
+	}
+
+	// Username bucket rate limiting across distinct IPs.
+	srv2 := NewServer(st, false)
+	srv2.authLimiter = newRateLimiter(3, time.Minute)
+	h2 := srv2.Handler()
+	for i := range 3 {
+		req := httptest.NewRequest(http.MethodPost, "/account.php",
+			strings.NewReader(url.Values{"data": {`{"username":"ghost2","password":"wrong","mode":"login"}`}}.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.RemoteAddr = fmt.Sprintf("10.0.0.%d:1234", i+1)
+		rec := httptest.NewRecorder()
+		h2.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("user-bucket attempt %d status = %d, want 200", i+1, rec.Code)
+		}
+	}
+	req := httptest.NewRequest(http.MethodPost, "/account.php",
+		strings.NewReader(url.Values{"data": {`{"username":"GHOST2","password":"wrong","mode":"login"}`}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.RemoteAddr = "10.0.0.99:1234"
+	rec = httptest.NewRecorder()
+	h2.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("user-bucket 4th attempt status = %d, want 429", rec.Code)
+	}
+
+	// Rate limiter window expiration & pruning.
+	now := time.Unix(1000, 0)
+	rl := newRateLimiter(2, time.Minute)
+	rl.nowFunc = func() time.Time { return now }
+	rl.lastPrune = now
+	if !rl.allow("k1") || !rl.allow("k1") || rl.allow("k1") {
+		t.Fatal("rateLimiter did not enforce limit=2")
+	}
+	now = now.Add(time.Minute + time.Second)
+	if !rl.allow("k2") {
+		t.Fatal("rateLimiter did not allow after window elapsed")
+	}
+	if _, stillPresent := rl.buckets["k1"]; stillPresent {
+		t.Fatal("rateLimiter did not prune expired bucket k1")
+	}
+
+	// Password semaphore respects canceled context instead of hanging.
+	srv3 := NewServer(st, false)
+	for range cap(srv3.pwSem) {
+		srv3.pwSem <- struct{}{}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req = httptest.NewRequest(http.MethodPost, "/account.php",
+		strings.NewReader(url.Values{"data": {`{"username":"james","password":"password123","mode":"login"}`}}.Encode())).WithContext(ctx)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	srv3.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("canceled pwSem status = %d, want 503", rec.Code)
+	}
+	for range cap(srv3.pwSem) {
+		<-srv3.pwSem
+	}
+}
+
+func TestInputAndBatchLimits(t *testing.T) {
+	st, h := newTestHandler(t, false)
+	uid := createUser(t, st, "james", "password123")
+	_ = st.InsertAuthCode(uid, "james", "9m89x0", "browser", 1000, "test")
+
+	// Login to test account API limits too.
+	rec := postJSON(t, h, "/account.php", `{"username":"james","password":"password123","mode":"login"}`)
+	token := decodeResp(t, rec).Login
+
+	// Oversized device name on sync addauth and account addauth.
+	longDevice := strings.Repeat("d", maxDeviceLen+1)
+	rec = postJSON(t, h, "/api.php",
+		`{"username":"james","password":"password123","device":"`+longDevice+`","mode":"addauth"}`)
+	if got := decodeResp(t, rec); got.Error != "device name too long" {
+		t.Fatalf("sync addauth long device = %+v", got)
+	}
+	rec = postJSON(t, h, "/account.php",
+		`{"username":"james","login":"`+token+`","device":"`+longDevice+`","mode":"addauth"}`)
+	if got := decodeResp(t, rec); got.Error != "device name too long" {
+		t.Fatalf("account addauth long device = %+v", got)
+	}
+
+	// Too many links on JSON update and read (> 5000).
+	var lb strings.Builder
+	lb.WriteString(`{"username":"james","auth":"9m89x0","mode":"update","links":[`)
+	for i := range maxLinksPerRequest + 1 {
+		if i > 0 {
+			lb.WriteByte(',')
+		}
+		fmt.Fprintf(&lb, `{"id":"l%05d"}`, i)
+	}
+	lb.WriteString(`]}`)
+	rec = postJSON(t, h, "/api.php", lb.String())
+	if got := decodeResp(t, rec); got.Error != "too many links" {
+		t.Fatalf("too many links update = %+v", got)
+	}
+
+	readTooMany := strings.Replace(lb.String(), `"mode":"update"`, `"mode":"read"`, 1)
+	rec = postJSON(t, h, "/api.php", readTooMany)
+	if got := decodeResp(t, rec); got.Error != "too many links" {
+		t.Fatalf("too many links read = %+v", got)
+	}
+
+	// Too many links on plaintext update (> 5000).
+	plainIDs := make([]string, maxLinksPerRequest+1)
+	for i := range plainIDs {
+		plainIDs[i] = fmt.Sprintf("p%05d", i)
+	}
+	rec = post(t, h, "/api.php", url.Values{
+		"username": {"james"}, "auth": {"9m89x0"}, "mode": {"update"},
+		"links": {strings.Join(plainIDs, ",")},
+	})
+	if rec.Body.String() != "error: too many links" {
+		t.Fatalf("plaintext too many links = %q", rec.Body.String())
+	}
+
+	// Too many devices on account delete (> 500).
+	var db strings.Builder
+	db.WriteString(`{"username":"james","login":"` + token + `","mode":"delete","devices":[`)
+	for i := range maxDevicesPerRequest + 1 {
+		if i > 0 {
+			db.WriteByte(',')
+		}
+		fmt.Fprintf(&db, `{"id":"d%05d"}`, i)
+	}
+	db.WriteString(`]}`)
+	rec = postJSON(t, h, "/account.php", db.String())
+	if got := decodeResp(t, rec); got.Error != "too many devices" {
+		t.Fatalf("too many devices delete = %+v", got)
+	}
+
+	// Oversized dev is truncated safely without splitting UTF-8, and >64-byte link ID is skipped.
+	longDev := strings.Repeat("é", 100) // 200 UTF-8 bytes
+	longLinkID := strings.Repeat("x", maxLinkIDLen+1)
+	rec = postJSON(t, h, "/api.php",
+		`{"username":"james","auth":"9m89x0","dev":"`+longDev+`","mode":"update","links":[{"id":"`+longLinkID+`"},{"id":"valid1"}]}`)
+	if got := decodeResp(t, rec); got.Success != "1 links updated" {
+		t.Fatalf("long link id filter = %+v", got)
+	}
+	links, err := st.ReadLinks(uid, []string{"valid1"})
+	if err != nil || len(links) != 1 {
+		t.Fatalf("ReadLinks valid1 = %+v, err %v", links, err)
+	}
+	if len(links[0].Developers) > maxDevLen || !utf8.ValidString(links[0].Developers) {
+		t.Fatalf("truncated dev invalid: len=%d valid=%v", len(links[0].Developers), utf8.ValidString(links[0].Developers))
+	}
+}
+

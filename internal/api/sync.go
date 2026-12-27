@@ -21,12 +21,21 @@ type authIdentity struct {
 
 // checkAuth mirrors the original: try the device auth code first, then fall
 // back to the account password (device becomes "none").
-func (s *Server) checkAuth(w http.ResponseWriter, username, authStr string, f format) (authIdentity, bool) {
+func (s *Server) checkAuth(w http.ResponseWriter, r *http.Request, username, authStr string, f format) (authIdentity, bool) {
 	if ac, err := s.store.FindAuthCode(username, authStr); err == nil {
 		return authIdentity{userID: ac.UserID, device: ac.Description}, true
 	}
+	if !s.allowAuthAttempt(r, username) {
+		writeErrorStatus(w, http.StatusTooManyRequests, f, "too many requests")
+		return authIdentity{}, false
+	}
 	if u, err := s.store.GetUserByUsername(username); err == nil {
-		if s.verifyPassword(u, authStr) {
+		matched, canceled := s.verifyPassword(r.Context(), u, authStr)
+		if canceled {
+			writeErrorStatus(w, http.StatusServiceUnavailable, f, "request canceled")
+			return authIdentity{}, false
+		}
+		if matched {
 			return authIdentity{userID: u.ID, device: "none"}, true
 		}
 	}
@@ -36,7 +45,15 @@ func (s *Server) checkAuth(w http.ResponseWriter, username, authStr string, f fo
 
 // syncAddAuth implements mode=addauth on the sync API: authenticate with the
 // account password and mint a new device auth code.
-func (s *Server) syncAddAuth(w http.ResponseWriter, req *requestData, f format) {
+func (s *Server) syncAddAuth(w http.ResponseWriter, r *http.Request, req *requestData, f format) {
+	if len(req.Device) > maxDeviceLen {
+		writeError(w, f, "device name too long")
+		return
+	}
+	if !s.allowAuthAttempt(r, req.Username) {
+		writeErrorStatus(w, http.StatusTooManyRequests, f, "too many requests")
+		return
+	}
 	u, err := s.store.GetUserByUsername(req.Username)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, f, "user not found")
@@ -46,7 +63,12 @@ func (s *Server) syncAddAuth(w http.ResponseWriter, req *requestData, f format) 
 		writeError(w, f, "database error")
 		return
 	}
-	if !s.verifyPassword(u, req.Password) {
+	matched, canceled := s.verifyPassword(r.Context(), u, req.Password)
+	if canceled {
+		writeErrorStatus(w, http.StatusServiceUnavailable, f, "request canceled")
+		return
+	}
+	if !matched {
 		writeError(w, f, "username or password incorrect")
 		return
 	}
@@ -58,20 +80,59 @@ func (s *Server) syncAddAuth(w http.ResponseWriter, req *requestData, f format) 
 	writeDevice(w, f, req.Device, code)
 }
 
-// buildUpdates folds parsed link inputs into the updates map exactly like the
+type updateBatch struct {
+	byID  map[string]*store.LinkUpdate
+	order []string
+}
+
+func newUpdateBatch() *updateBatch {
+	return &updateBatch{byID: make(map[string]*store.LinkUpdate)}
+}
+
+func (b *updateBatch) getOrCreate(id string) *store.LinkUpdate {
+	if u, ok := b.byID[id]; ok {
+		return u
+	}
+	u := &store.LinkUpdate{LinkID: id}
+	b.byID[id] = u
+	b.order = append(b.order, id)
+	return u
+}
+
+func (b *updateBatch) setComment(u *store.LinkUpdate, count int64) {
+	if u.HasComment {
+		u.CommentCount = max(u.CommentCount, count)
+	} else {
+		u.HasComment = true
+		u.CommentCount = count
+	}
+}
+
+func (b *updateBatch) slice() []store.LinkUpdate {
+	out := make([]store.LinkUpdate, 0, len(b.order))
+	for _, id := range b.order {
+		out = append(out, *b.byID[id])
+	}
+	return out
+}
+
+func (b *updateBatch) len() int {
+	return len(b.order)
+}
+
+// buildUpdates folds parsed link inputs into an ordered update batch like the
 // PHP code: a present comments value > -1 is a comment update (plus a link
-// mark when `both` is set); anything else is a link mark only.
-func buildUpdates(links []linkInput) map[string]*store.LinkUpdate {
-	updates := make(map[string]*store.LinkUpdate)
+// mark when `both` is set); anything else is a link mark only. Duplicate link
+// entries keep the maximum comment count.
+func buildUpdates(links []linkInput) *updateBatch {
+	batch := newUpdateBatch()
 	for _, l := range links {
-		u, ok := updates[l.ID]
-		if !ok {
-			u = &store.LinkUpdate{LinkID: l.ID}
-			updates[l.ID] = u
+		if len(l.ID) > maxLinkIDLen {
+			continue
 		}
+		u := batch.getOrCreate(l.ID)
 		if l.CommentsPresent && l.Comments > -1 {
-			u.HasComment = true
-			u.CommentCount = l.Comments
+			batch.setComment(u, l.Comments)
 			if l.Both {
 				u.MarkLink = true
 			}
@@ -79,15 +140,7 @@ func buildUpdates(links []linkInput) map[string]*store.LinkUpdate {
 			u.MarkLink = true
 		}
 	}
-	return updates
-}
-
-func updatesSlice(updates map[string]*store.LinkUpdate) []store.LinkUpdate {
-	out := make([]store.LinkUpdate, 0, len(updates))
-	for _, u := range updates {
-		out = append(out, *u)
-	}
-	return out
+	return batch
 }
 
 type linkJSON struct {
@@ -173,25 +226,29 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 		s.createAccount(w, r, req, f)
 		return
 	case "addauth":
-		s.syncAddAuth(w, req, f)
+		s.syncAddAuth(w, r, req, f)
 		return
 	}
 
-	identity, authed := s.checkAuth(w, req.Username, req.Auth, f)
+	identity, authed := s.checkAuth(w, r, req.Username, req.Auth, f)
 	if !authed {
 		return
 	}
 
 	switch req.Mode {
 	case "update":
-		updates := buildUpdates(req.Links)
-		if err := s.store.UpsertLinks(identity.userID, req.Dev, identity.device, updatesSlice(updates), nowUnix()); err != nil {
+		if len(req.Links) > maxLinksPerRequest {
+			writeError(w, f, "too many links")
+			return
+		}
+		batch := buildUpdates(req.Links)
+		if err := s.store.UpsertLinks(identity.userID, req.Dev, identity.device, batch.slice(), nowUnix()); err != nil {
 			writeError(w, f, "database error")
 			return
 		}
 		// The original counts map entries, including ids the insert loop
 		// skips for being too short.
-		writeSuccess(w, f, fmt.Sprintf("%d links updated", len(updates)))
+		writeSuccess(w, f, fmt.Sprintf("%d links updated", batch.len()))
 	case "history":
 		links, err := s.store.HistoryLinks(identity.userID, req.Time, req.Offset)
 		if err != nil {
@@ -204,8 +261,15 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 			writeError(w, f, "no links requested")
 			return
 		}
+		if len(req.Links) > maxLinksPerRequest {
+			writeError(w, f, "too many links")
+			return
+		}
 		ids := make([]string, 0, len(req.Links))
 		for _, l := range req.Links {
+			if len(l.ID) > maxLinkIDLen {
+				continue
+			}
 			ids = append(ids, l.ID)
 		}
 		links, err := s.store.ReadLinks(identity.userID, ids)
@@ -238,49 +302,88 @@ func (s *Server) handleSyncPlain(w http.ResponseWriter, r *http.Request) {
 	authStr := r.PostForm.Get("auth")
 	dev := "unknown"
 	if _, ok := r.PostForm["dev"]; ok {
-		dev = r.PostForm.Get("dev")
+		dev = truncateBytes(r.PostForm.Get("dev"), maxDevLen)
 	}
 
-	identity, authed := s.checkAuth(w, username, authStr, formatText)
+	identity, authed := s.checkAuth(w, r, username, authStr, formatText)
 	if !authed {
 		return
 	}
 
 	if mode == "update" {
-		updates := make(map[string]*store.LinkUpdate)
-		for _, id := range splitPlainList(r.PostForm.Get("links")) {
-			u, ok := updates[id]
-			if !ok {
-				u = &store.LinkUpdate{LinkID: id}
-				updates[id] = u
+		batch := newUpdateBatch()
+		if linksVal := r.PostForm.Get("links"); linksVal != "" {
+			rawLinks := splitPlainList(linksVal)
+			if len(rawLinks) > maxLinksPerRequest {
+				writeError(w, formatText, "too many links")
+				return
 			}
-			u.MarkLink = true
-		}
-		if _, present := r.PostForm["comments"]; present {
-			for _, c := range splitPlainList(r.PostForm.Get("comments")) {
-				parts := strings.Split(c, ":")
-				if len(parts) != 2 {
+			for _, id := range rawLinks {
+				if id == "" || len(id) > maxLinkIDLen {
 					continue
 				}
-				u, ok := updates[parts[0]]
-				if !ok {
-					u = &store.LinkUpdate{LinkID: parts[0]}
-					updates[parts[0]] = u
-				}
-				n, _ := strconv.ParseInt(parts[1], 10, 64)
-				u.HasComment = true
-				u.CommentCount = n
+				u := batch.getOrCreate(id)
+				u.MarkLink = true
 			}
 		}
-		if err := s.store.UpsertLinks(identity.userID, dev, identity.device, updatesSlice(updates), nowUnix()); err != nil {
+		if _, present := r.PostForm["comments"]; present {
+			if commentsVal := r.PostForm.Get("comments"); commentsVal != "" {
+				rawComments := splitPlainList(commentsVal)
+				if len(rawComments) > maxLinksPerRequest {
+					writeError(w, formatText, "too many links")
+					return
+				}
+				for _, c := range rawComments {
+					parts := strings.Split(c, ":")
+					if len(parts) != 2 {
+						continue
+					}
+					id := parts[0]
+					if id == "" || len(id) > maxLinkIDLen {
+						continue
+					}
+					n, err := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+					if err != nil || n < 0 {
+						continue
+					}
+					if _, exists := batch.byID[id]; !exists && batch.len() >= maxLinksPerRequest {
+						writeError(w, formatText, "too many links")
+						return
+					}
+					u := batch.getOrCreate(id)
+					batch.setComment(u, n)
+				}
+			}
+		}
+		if err := s.store.UpsertLinks(identity.userID, dev, identity.device, batch.slice(), nowUnix()); err != nil {
 			writeError(w, formatText, "database error")
 			return
 		}
-		writeSuccess(w, formatText, fmt.Sprintf("%d links updated", len(updates)))
+		writeSuccess(w, formatText, fmt.Sprintf("%d links updated", batch.len()))
 		return
 	}
 
-	ids := splitPlainList(r.PostForm.Get("links"))
+	linksVal := r.PostForm.Get("links")
+	if linksVal == "" {
+		writeError(w, formatText, "no links requested")
+		return
+	}
+	rawLinks := splitPlainList(linksVal)
+	if len(rawLinks) > maxLinksPerRequest {
+		writeError(w, formatText, "too many links")
+		return
+	}
+	ids := make([]string, 0, len(rawLinks))
+	for _, id := range rawLinks {
+		if id == "" || len(id) > maxLinkIDLen {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		writeError(w, formatText, "no links requested")
+		return
+	}
 	links, err := s.store.ReadLinks(identity.userID, ids)
 	if err != nil {
 		writeError(w, formatText, "database error")

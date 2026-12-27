@@ -22,36 +22,40 @@ import (
 	"golang.org/x/crypto/pbkdf2"
 )
 
-// Argon2id parameters for new password hashes.
+// Argon2id parameters for new password hashes and safety bounds for verification.
 const (
-	argonMemoryKiB = 65536
-	argonTime      = 3
-	argonThreads   = 2
-	argonSaltLen   = 16
-	argonKeyLen    = 32
+	argonMemoryKiB    = 65536
+	argonTime         = 3
+	argonThreads      = 2
+	argonSaltLen      = 16
+	argonKeyLen       = 32
+	maxArgonMemoryKiB = 1024 * 1024 // 1 GiB
+	maxArgonTime      = 100
 )
 
 // Legacy PBKDF2 parameters, matching the original pbkdf2.php:
 // PBKDF2-HMAC-SHA512, 10000 iterations, 64-byte output.
 const (
-	legacyPrefix     = "pbkdf2-sha512"
-	legacyIterations = 10000
-	legacyKeyLen     = 64
+	legacyPrefix        = "pbkdf2-sha512"
+	legacyIterations    = 10000
+	legacyKeyLen        = 64
+	maxLegacyIterations = 10_000_000
 )
 
-// HashPassword returns a PHC-encoded argon2id hash of password:
+// HashPassword returns a PHC-encoded argon2id hash of password using standard
+// unpadded base64:
 //
-//	$argon2id$v=19$m=65536,t=3,p=2$<std-b64 salt>$<std-b64 hash>
+//	$argon2id$v=19$m=65536,t=3,p=2$<raw-b64 salt>$<raw-b64 hash>
 func HashPassword(password string) (string, error) {
 	salt := make([]byte, argonSaltLen)
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
 	key := argon2.IDKey([]byte(password), salt, argonTime, argonMemoryKiB, argonThreads, argonKeyLen)
-	return fmt.Sprintf("$argon2id$v=19$m=%d,t=%d,p=%d$%s$%s",
-		argonMemoryKiB, argonTime, argonThreads,
-		base64.StdEncoding.EncodeToString(salt),
-		base64.StdEncoding.EncodeToString(key)), nil
+	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
+		argon2.Version, argonMemoryKiB, argonTime, argonThreads,
+		base64.RawStdEncoding.EncodeToString(salt),
+		base64.RawStdEncoding.EncodeToString(key)), nil
 }
 
 // VerifyPassword checks password against a stored hash. It reports whether the
@@ -71,8 +75,7 @@ func VerifyPassword(password, stored string) (ok bool, legacy bool) {
 		if len(parts) != 4 {
 			return false, true
 		}
-		converted := legacyPrefix + "$" + parts[1] + "$" + parts[2] + "$" + parts[3]
-		return verifyLegacyPBKDF2(password, converted), true
+		return verifyLegacyPBKDF2Parts(password, parts[1], parts[2], parts[3]), true
 	}
 	return false, false
 }
@@ -80,24 +83,42 @@ func VerifyPassword(password, stored string) (ok bool, legacy bool) {
 func verifyArgon2id(password, stored string) bool {
 	// $argon2id$v=19$m=...,t=...,p=...$salt$hash
 	parts := strings.Split(stored, "$")
-	if len(parts) != 6 || parts[1] != "argon2id" {
+	if len(parts) != 6 || parts[0] != "" || parts[1] != "argon2id" {
+		return false
+	}
+	if parts[2] != fmt.Sprintf("v=%d", argon2.Version) {
 		return false
 	}
 	var mem, t uint32
 	var threads uint8
-	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &mem, &t, &threads); err != nil {
+	if n, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &mem, &t, &threads); err != nil || n != 3 {
 		return false
 	}
-	salt, err := base64.StdEncoding.DecodeString(parts[4])
-	if err != nil {
+	if fmt.Sprintf("m=%d,t=%d,p=%d", mem, t, threads) != parts[3] {
 		return false
 	}
-	want, err := base64.StdEncoding.DecodeString(parts[5])
+	if mem == 0 || mem > maxArgonMemoryKiB || t == 0 || t > maxArgonTime || threads == 0 {
+		return false
+	}
+	salt, err := decodeBase64Flex(parts[4])
+	if err != nil || len(salt) == 0 {
+		return false
+	}
+	want, err := decodeBase64Flex(parts[5])
 	if err != nil || len(want) == 0 {
 		return false
 	}
 	got := argon2.IDKey([]byte(password), salt, t, mem, threads, uint32(len(want)))
 	return subtle.ConstantTimeCompare(got, want) == 1
+}
+
+// decodeBase64Flex decodes either standard unpadded PHC base64 or legacy padded
+// base64 (emitted by older versions of synccit-go).
+func decodeBase64Flex(s string) ([]byte, error) {
+	if strings.Contains(s, "=") {
+		return base64.StdEncoding.DecodeString(s)
+	}
+	return base64.RawStdEncoding.DecodeString(s)
 }
 
 // verifyLegacyPBKDF2 verifies the format
@@ -114,15 +135,22 @@ func verifyLegacyPBKDF2(password, stored string) bool {
 	if len(parts) != 4 || parts[0] != legacyPrefix {
 		return false
 	}
-	iter, err := strconv.Atoi(parts[1])
-	if err != nil || iter <= 0 {
+	return verifyLegacyPBKDF2Parts(password, parts[1], parts[2], parts[3])
+}
+
+func verifyLegacyPBKDF2Parts(password, iterStr, saltStr, hashB64 string) bool {
+	iter, err := strconv.Atoi(iterStr)
+	if err != nil || iter <= 0 || iter > maxLegacyIterations {
 		return false
 	}
-	want, err := base64.StdEncoding.DecodeString(parts[3])
+	if saltStr == "" {
+		return false
+	}
+	want, err := base64.StdEncoding.DecodeString(hashB64)
 	if err != nil || len(want) == 0 {
 		return false
 	}
-	got := pbkdf2.Key([]byte(password), []byte(parts[2]), iter, len(want), sha512.New)
+	got := pbkdf2.Key([]byte(password), []byte(saltStr), iter, len(want), sha512.New)
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 

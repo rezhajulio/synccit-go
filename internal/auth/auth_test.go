@@ -4,8 +4,12 @@
 package auth
 
 import (
+	"encoding/base64"
+	"fmt"
 	"strings"
 	"testing"
+
+	"golang.org/x/crypto/argon2"
 )
 
 // Legacy test vector, generated with the exact original algorithm semantics
@@ -20,6 +24,7 @@ const (
 	legacySaltB64  = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw=="
 	legacyHashB64  = "3HNFH3QN9wFnS/SoYG7erPNKNHDDe3MAH6wNrnE/EuTdtP1vj5h8NzHesw0gq+SkfcutP1g6HapkbDhZC901dA=="
 	legacyStored   = "pbkdf2-sha512$10000$" + legacySaltB64 + "$" + legacyHashB64
+	legacySha512   = "sha512:10000:" + legacySaltB64 + ":" + legacyHashB64
 )
 
 func TestLegacyVectorVerify(t *testing.T) {
@@ -32,6 +37,33 @@ func TestLegacyVectorVerify(t *testing.T) {
 	}
 	if ok, _ := VerifyPassword("wrong password", legacyStored); ok {
 		t.Fatalf("wrong password verified against legacy hash")
+	}
+}
+
+func TestLegacySha512PrefixVerify(t *testing.T) {
+	ok, legacy := VerifyPassword(legacyPassword, legacySha512)
+	if !ok || !legacy {
+		t.Fatalf("sha512: vector verify: ok=%v legacy=%v, want true, true", ok, legacy)
+	}
+	if ok, legacy := VerifyPassword("wrong password", legacySha512); ok || !legacy {
+		t.Fatalf("sha512: wrong password: ok=%v legacy=%v, want false, true", ok, legacy)
+	}
+	malformed := []string{
+		"sha512:10000:onlythree",
+		"sha512:0:" + legacySaltB64 + ":" + legacyHashB64,
+		"sha512:-1:" + legacySaltB64 + ":" + legacyHashB64,
+		"sha512:10000001:" + legacySaltB64 + ":" + legacyHashB64,
+		"sha512:10000::" + legacyHashB64,
+		"sha512:10000:" + legacySaltB64 + ":",
+		"pbkdf2-sha512$10000001$" + legacySaltB64 + "$" + legacyHashB64,
+		"pbkdf2-sha512$0$" + legacySaltB64 + "$" + legacyHashB64,
+		"pbkdf2-sha512$10000$$" + legacyHashB64,
+	}
+	for _, s := range malformed {
+		ok, legacy := VerifyPassword(legacyPassword, s)
+		if ok || !legacy {
+			t.Errorf("VerifyPassword(%q) = (ok=%v, legacy=%v), want (false, true)", s, ok, legacy)
+		}
 	}
 }
 
@@ -49,6 +81,13 @@ func TestArgon2idRoundTrip(t *testing.T) {
 	if !strings.HasPrefix(h, "$argon2id$v=19$m=65536,t=3,p=2$") {
 		t.Fatalf("unexpected PHC format: %s", h)
 	}
+	parts := strings.Split(h, "$")
+	if len(parts) != 6 {
+		t.Fatalf("unexpected PHC segment count %d: %s", len(parts), h)
+	}
+	if strings.Contains(parts[4], "=") || strings.Contains(parts[5], "=") {
+		t.Fatalf("HashPassword emitted padded base64 in salt/hash: %s", h)
+	}
 	ok, legacy := VerifyPassword("s3cret-password", h)
 	if !ok || legacy {
 		t.Fatalf("argon2id verify: ok=%v legacy=%v", ok, legacy)
@@ -60,6 +99,68 @@ func TestArgon2idRoundTrip(t *testing.T) {
 	h2, _ := HashPassword("s3cret-password")
 	if h == h2 {
 		t.Fatalf("two argon2id hashes are identical; salt is not random")
+	}
+}
+
+func TestArgon2idBackwardsCompatPaddedBase64(t *testing.T) {
+	salt := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	key := argon2.IDKey([]byte("legacy-argon-pass"), salt, 1, 8192, 1, 32)
+	paddedSalt := base64.StdEncoding.EncodeToString(salt)
+	paddedKey := base64.StdEncoding.EncodeToString(key)
+	if !strings.HasSuffix(paddedSalt, "==") || !strings.HasSuffix(paddedKey, "=") {
+		t.Fatalf("expected padded base64 in test vector: salt=%q key=%q", paddedSalt, paddedKey)
+	}
+	stored := fmt.Sprintf("$argon2id$v=19$m=8192,t=1,p=1$%s$%s", paddedSalt, paddedKey)
+
+	ok, legacy := VerifyPassword("legacy-argon-pass", stored)
+	if !ok || legacy {
+		t.Fatalf("padded argon2id verify: ok=%v legacy=%v, want true, false", ok, legacy)
+	}
+	if ok, _ := VerifyPassword("wrong-pass", stored); ok {
+		t.Fatalf("wrong password verified against padded argon2id hash")
+	}
+}
+
+func TestArgon2idMalformedNoPanic(t *testing.T) {
+	validSalt := base64.RawStdEncoding.EncodeToString([]byte("0123456789abcdef"))
+	validHash := base64.RawStdEncoding.EncodeToString(make([]byte, 32))
+
+	cases := []struct {
+		name   string
+		stored string
+	}{
+		{"t=0", fmt.Sprintf("$argon2id$v=19$m=8192,t=0,p=1$%s$%s", validSalt, validHash)},
+		{"p=0", fmt.Sprintf("$argon2id$v=19$m=8192,t=1,p=0$%s$%s", validSalt, validHash)},
+		{"m=0", fmt.Sprintf("$argon2id$v=19$m=0,t=1,p=1$%s$%s", validSalt, validHash)},
+		{"m too large", fmt.Sprintf("$argon2id$v=19$m=1048577,t=1,p=1$%s$%s", validSalt, validHash)},
+		{"t too large", fmt.Sprintf("$argon2id$v=19$m=8192,t=101,p=1$%s$%s", validSalt, validHash)},
+		{"wrong version v=18", fmt.Sprintf("$argon2id$v=18$m=8192,t=1,p=1$%s$%s", validSalt, validHash)},
+		{"version trailing garbage", fmt.Sprintf("$argon2id$v=19x$m=8192,t=1,p=1$%s$%s", validSalt, validHash)},
+		{"params trailing garbage", fmt.Sprintf("$argon2id$v=19$m=8192,t=1,p=1extra$%s$%s", validSalt, validHash)},
+		{"params leading space", fmt.Sprintf("$argon2id$v=19$ m=8192,t=1,p=1$%s$%s", validSalt, validHash)},
+		{"empty salt", fmt.Sprintf("$argon2id$v=19$m=8192,t=1,p=1$$%s", validHash)},
+		{"empty hash", fmt.Sprintf("$argon2id$v=19$m=8192,t=1,p=1$%s$", validSalt)},
+		{"invalid salt b64", fmt.Sprintf("$argon2id$v=19$m=8192,t=1,p=1$!!!$%s", validHash)},
+		{"invalid hash b64", fmt.Sprintf("$argon2id$v=19$m=8192,t=1,p=1$%s$!!!", validSalt)},
+		{"non-empty prefix", fmt.Sprintf("foo$argon2id$v=19$m=8192,t=1,p=1$%s$%s", validSalt, validHash)},
+		{"too few parts", "$argon2id$v=19$m=8192,t=1,p=1$" + validSalt},
+		{"too many parts", fmt.Sprintf("$argon2id$v=19$m=8192,t=1,p=1$%s$%s$extra", validSalt, validHash)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("VerifyPassword panicked on %q: %v", tc.stored, r)
+				}
+			}()
+			if ok, legacy := VerifyPassword("password", tc.stored); ok || legacy {
+				t.Fatalf("VerifyPassword(%q) = (ok=%v, legacy=%v), want (false, false)", tc.stored, ok, legacy)
+			}
+			if verifyArgon2id("password", tc.stored) {
+				t.Fatalf("verifyArgon2id(%q) = true, want false", tc.stored)
+			}
+		})
 	}
 }
 
@@ -95,6 +196,13 @@ func TestGenerateLoginTokenFormat(t *testing.T) {
 }
 
 func TestValidateAccount(t *testing.T) {
+	maxUser := strings.Repeat("a", MaxUsernameLen)
+	tooLongUser := strings.Repeat("a", MaxUsernameLen+1)
+	maxPass := strings.Repeat("p", MaxPasswordLen)
+	tooLongPass := strings.Repeat("p", MaxPasswordLen+1)
+	maxEmail := strings.Repeat("e", MaxEmailLen-len("@example.com")) + "@example.com"
+	tooLongEmail := strings.Repeat("e", MaxEmailLen-len("@example.com")+1) + "@example.com"
+
 	cases := []struct {
 		username, password, email, want string
 	}{
@@ -105,10 +213,34 @@ func TestValidateAccount(t *testing.T) {
 		{"james", "short", "", "password needs to be at least 6 characters long"},
 		{"bad name", "secret1", "", "username must consist of letters, numbers, or underscores"},
 		{"bad-name", "secret1", "", "username must consist of letters, numbers, or underscores"},
+		{maxUser, maxPass, maxEmail, ""},
+		{tooLongUser, "secret1", "", "username is too long"},
+		{strings.Repeat("!", MaxUsernameLen+1), "secret1", "", "username is too long"},
+		{"james", tooLongPass, "", "password is too long"},
+		{"james", "secret1", tooLongEmail, "email not valid"},
 	}
 	for _, c := range cases {
 		if got := ValidateAccount(c.username, c.password, c.email); got != c.want {
-			t.Errorf("ValidateAccount(%q,%q,%q) = %q, want %q", c.username, c.password, c.email, got, c.want)
+			t.Errorf("ValidateAccount(len(u)=%d,len(p)=%d,len(e)=%d) = %q, want %q",
+				len(c.username), len(c.password), len(c.email), got, c.want)
+		}
+	}
+}
+
+func TestValidatePassword(t *testing.T) {
+	cases := []struct {
+		password string
+		want     string
+	}{
+		{"secret", ""},
+		{strings.Repeat("p", MaxPasswordLen), ""},
+		{"short", "password needs to be at least 6 characters long"},
+		{"", "password needs to be at least 6 characters long"},
+		{strings.Repeat("p", MaxPasswordLen+1), "password is too long"},
+	}
+	for _, c := range cases {
+		if got := ValidatePassword(c.password); got != c.want {
+			t.Errorf("ValidatePassword(len=%d) = %q, want %q", len(c.password), got, c.want)
 		}
 	}
 }
