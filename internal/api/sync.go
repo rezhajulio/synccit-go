@@ -22,14 +22,25 @@ type authIdentity struct {
 // checkAuth mirrors the original: try the device auth code first, then fall
 // back to the account password (device becomes "none").
 func (s *Server) checkAuth(w http.ResponseWriter, r *http.Request, username, authStr string, f format) (authIdentity, bool) {
-	if ac, err := s.store.FindAuthCode(username, authStr); err == nil {
+	ac, err := s.store.FindAuthCode(r.Context(), username, authStr)
+	if err == nil {
+		now := s.nowUnix()
+		if ac.LastUsed == 0 || now-ac.LastUsed >= activityTouchInterval {
+			if touchErr := s.store.TouchAuthCodeUsage(r.Context(), ac.ID, ac.UserID, now, remoteIP(r)); touchErr != nil {
+				s.logger.Warn("touch auth code usage failed", "op", "TouchAuthCodeUsage", "err", touchErr)
+			}
+		}
 		return authIdentity{userID: ac.UserID, device: ac.Description}, true
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		s.writeStoreError(w, f, "find auth code failed", "FindAuthCode", err)
+		return authIdentity{}, false
 	}
 	if limited, retryAfter := s.authRateLimited(r, username); limited {
 		writeTooManyRequests(w, f, retryAfter)
 		return authIdentity{}, false
 	}
-	u, err := s.store.GetUserByUsername(username)
+	u, err := s.store.GetUserByUsername(r.Context(), username)
 	if errors.Is(err, store.ErrNotFound) {
 		if _, ok, retryAfter := s.reserveAuthAttempt(r, username); !ok {
 			writeTooManyRequests(w, f, retryAfter)
@@ -39,7 +50,7 @@ func (s *Server) checkAuth(w http.ResponseWriter, r *http.Request, username, aut
 		return authIdentity{}, false
 	}
 	if err != nil {
-		writeError(w, f, "not authorized")
+		s.writeStoreError(w, f, "get user failed", "GetUserByUsername", err)
 		return authIdentity{}, false
 	}
 	matched, limited, retryAfter, canceled := s.verifyPasswordRateLimited(r, u, username, authStr)
@@ -52,6 +63,12 @@ func (s *Server) checkAuth(w http.ResponseWriter, r *http.Request, username, aut
 		return authIdentity{}, false
 	}
 	if matched {
+		now := s.nowUnix()
+		if u.LastActivity == 0 || now-u.LastActivity >= activityTouchInterval {
+			if touchErr := s.store.TouchUserActivity(r.Context(), u.ID, now, remoteIP(r)); touchErr != nil {
+				s.logger.Warn("touch user activity failed", "op", "TouchUserActivity", "err", touchErr)
+			}
+		}
 		return authIdentity{userID: u.ID, device: "none"}, true
 	}
 	writeError(w, f, "not authorized")
@@ -69,7 +86,7 @@ func (s *Server) syncAddAuth(w http.ResponseWriter, r *http.Request, req *reques
 		writeTooManyRequests(w, f, retryAfter)
 		return
 	}
-	u, err := s.store.GetUserByUsername(req.Username)
+	u, err := s.store.GetUserByUsername(r.Context(), req.Username)
 	if errors.Is(err, store.ErrNotFound) {
 		if _, ok, retryAfter := s.reserveAuthAttempt(r, req.Username); !ok {
 			writeTooManyRequests(w, f, retryAfter)
@@ -79,7 +96,7 @@ func (s *Server) syncAddAuth(w http.ResponseWriter, r *http.Request, req *reques
 		return
 	}
 	if err != nil {
-		writeError(w, f, "database error")
+		s.writeStoreError(w, f, "get user failed", "GetUserByUsername", err)
 		return
 	}
 	matched, limited, retryAfter, canceled := s.verifyPasswordRateLimited(r, u, req.Username, req.Password)
@@ -95,9 +112,9 @@ func (s *Server) syncAddAuth(w http.ResponseWriter, r *http.Request, req *reques
 		writeError(w, f, "username or password incorrect")
 		return
 	}
-	code, err := s.addAuthCode(u.ID, u.Username, req.Device, req.Dev)
+	code, err := s.addAuthCode(r.Context(), u.ID, u.Username, req.Device, req.Dev)
 	if err != nil {
-		writeError(w, f, "database error")
+		s.writeStoreError(w, f, "add auth code failed", "InsertAuthCode", err)
 		return
 	}
 	writeDevice(w, f, req.Device, code)
@@ -266,17 +283,17 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		batch := buildUpdates(req.Links)
-		if err := s.store.UpsertLinks(identity.userID, req.Dev, identity.device, batch.slice(), nowUnix()); err != nil {
-			writeError(w, f, "database error")
+		if err := s.store.UpsertLinks(r.Context(), identity.userID, req.Dev, identity.device, batch.slice(), s.nowUnix()); err != nil {
+			s.writeStoreError(w, f, "upsert links failed", "UpsertLinks", err)
 			return
 		}
 		// The original counts map entries, including ids the insert loop
 		// skips for being too short.
 		writeSuccess(w, f, fmt.Sprintf("%d links updated", batch.len()))
 	case "history":
-		links, err := s.store.HistoryLinks(identity.userID, req.Time, req.Offset)
+		links, err := s.store.HistoryLinks(r.Context(), identity.userID, req.Time, req.Offset)
 		if err != nil {
-			writeError(w, f, "database error")
+			s.writeStoreError(w, f, "history links failed", "HistoryLinks", err)
 			return
 		}
 		writeLinks(w, f, links)
@@ -296,9 +313,9 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 			}
 			ids = append(ids, l.ID)
 		}
-		links, err := s.store.ReadLinks(identity.userID, ids)
+		links, err := s.store.ReadLinks(r.Context(), identity.userID, ids)
 		if err != nil {
-			writeError(w, f, "database error")
+			s.writeStoreError(w, f, "read links failed", "ReadLinks", err)
 			return
 		}
 		writeLinks(w, f, links)
@@ -381,8 +398,8 @@ func (s *Server) handleSyncPlain(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if err := s.store.UpsertLinks(identity.userID, dev, identity.device, batch.slice(), nowUnix()); err != nil {
-			writeError(w, formatText, "database error")
+		if err := s.store.UpsertLinks(r.Context(), identity.userID, dev, identity.device, batch.slice(), s.nowUnix()); err != nil {
+			s.writeStoreError(w, formatText, "upsert links failed", "UpsertLinks", err)
 			return
 		}
 		writeSuccess(w, formatText, fmt.Sprintf("%d links updated", batch.len()))
@@ -410,9 +427,9 @@ func (s *Server) handleSyncPlain(w http.ResponseWriter, r *http.Request) {
 		writeError(w, formatText, "no links found")
 		return
 	}
-	links, err := s.store.ReadLinks(identity.userID, ids)
+	links, err := s.store.ReadLinks(r.Context(), identity.userID, ids)
 	if err != nil {
-		writeError(w, formatText, "database error")
+		s.writeStoreError(w, formatText, "read links failed", "ReadLinks", err)
 		return
 	}
 	writeLinks(w, formatText, links)

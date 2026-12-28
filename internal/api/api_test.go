@@ -8,7 +8,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -44,7 +46,7 @@ func createUser(t testing.TB, st *store.Store, username, password string) int64 
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := st.CreateUser(username, hash, "", 1000, "test", "")
+	id, err := st.CreateUser(context.Background(), username, hash, "", 1000, "test", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +63,7 @@ func createFastUser(t testing.TB, st *store.Store, username, password string) in
 		argon2.Version,
 		base64.RawStdEncoding.EncodeToString(salt),
 		base64.RawStdEncoding.EncodeToString(key))
-	id, err := st.CreateUser(username, hash, "", 1000, "test", "")
+	id, err := st.CreateUser(context.Background(), username, hash, "", 1000, "test", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +135,7 @@ func decodeRead(t *testing.T, rec *httptest.ResponseRecorder) []readItem {
 func TestSyncUpdateReadJSON(t *testing.T) {
 	st, h := newTestHandler(t, false)
 	uid := createUser(t, st, "james", "password123")
-	if err := st.InsertAuthCode(uid, "james", "9m89x0", "test device", 1000, "test"); err != nil {
+	if err := st.InsertAuthCode(context.Background(), uid, "james", "9m89x0", "test device", 1000, "test"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -251,7 +253,7 @@ func TestCreateGatingAndValidation(t *testing.T) {
 
 	// The created account can immediately sync using its password as auth
 	// (the checkAuth password fallback).
-	u, err := st.GetUserByUsername("newuser")
+	u, err := st.GetUserByUsername(context.Background(), "newuser")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,7 +306,7 @@ func TestAddAuthFlow(t *testing.T) {
 func TestPlaintextRoundTrip(t *testing.T) {
 	st, h := newTestHandler(t, false)
 	uid := createUser(t, st, "james", "password123")
-	_ = st.InsertAuthCode(uid, "james", "9m89x0", "browser", 1000, "test")
+	_ = st.InsertAuthCode(context.Background(), uid, "james", "9m89x0", "browser", 1000, "test")
 
 	rec := post(t, h, "/api.php", url.Values{
 		"username": {"james"}, "auth": {"9m89x0"}, "mode": {"update"},
@@ -339,7 +341,7 @@ func TestPlaintextRoundTrip(t *testing.T) {
 func TestXMLRoundTrip(t *testing.T) {
 	st, h := newTestHandler(t, false)
 	uid := createUser(t, st, "james", "password123")
-	_ = st.InsertAuthCode(uid, "james", "9m89x0", "browser", 1000, "test")
+	_ = st.InsertAuthCode(context.Background(), uid, "james", "9m89x0", "browser", 1000, "test")
 
 	updateXML := `<?xml version="1.0"?>
 <synccit><username>james</username><auth>9m89x0</auth><dev>synccit xml</dev><mode>update</mode>
@@ -470,8 +472,8 @@ func TestAppsAPI(t *testing.T) {
 	if rec.Body.String() != "[]" {
 		t.Fatalf("apps empty = %q", rec.Body.String())
 	}
-	_ = st.InsertApp("Android App", "for android", "https://example.com/android", "android")
-	_ = st.InsertApp("iOS App", "for ios", "https://example.com/ios", "ios")
+	_ = st.InsertApp(context.Background(), "Android App", "for android", "https://example.com/android", "android")
+	_ = st.InsertApp(context.Background(), "iOS App", "for ios", "https://example.com/ios", "ios")
 
 	rec = post(t, h, "/apps", url.Values{})
 	var all []appJSON
@@ -500,7 +502,7 @@ const (
 
 func createLegacyUser(t *testing.T, st *store.Store, username string) {
 	t.Helper()
-	if _, err := st.CreateUser(username, legacyStored, "", 1000, "import", ""); err != nil {
+	if _, err := st.CreateUser(context.Background(), username, legacyStored, "", 1000, "import", ""); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -515,7 +517,7 @@ func TestLegacyPasswordUpgrade(t *testing.T) {
 	if got := decodeResp(t, rec); got.Success != "device key added" {
 		t.Fatalf("legacy addauth = %+v (body %s)", got, rec.Body.String())
 	}
-	u, err := st.GetUserByUsername("legacy1")
+	u, err := st.GetUserByUsername(context.Background(), "legacy1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -530,7 +532,7 @@ func TestLegacyPasswordUpgrade(t *testing.T) {
 	if got := decodeResp(t, rec); got.Success != "1 links updated" {
 		t.Fatalf("legacy fallback update = %+v", got)
 	}
-	u, _ = st.GetUserByUsername("legacy2")
+	u, _ = st.GetUserByUsername(context.Background(), "legacy2")
 	if !strings.HasPrefix(u.PasswordHash, "$argon2id$") {
 		t.Fatalf("hash not upgraded after fallback auth")
 	}
@@ -542,7 +544,7 @@ func TestLegacyPasswordUpgrade(t *testing.T) {
 	if got := decodeResp(t, rec); got.Success != "login hash added" {
 		t.Fatalf("legacy account login = %+v", got)
 	}
-	u, _ = st.GetUserByUsername("legacy3")
+	u, _ = st.GetUserByUsername(context.Background(), "legacy3")
 	if !strings.HasPrefix(u.PasswordHash, "$argon2id$") {
 		t.Fatalf("hash not upgraded after account login")
 	}
@@ -559,7 +561,7 @@ func TestLegacyPasswordUpgrade(t *testing.T) {
 func TestDuplicateLinksKeepMaxCommentCount(t *testing.T) {
 	st, h := newTestHandler(t, false)
 	uid := createUser(t, st, "james", "password123")
-	if err := st.InsertAuthCode(uid, "james", "9m89x0", "browser", 1000, "test"); err != nil {
+	if err := st.InsertAuthCode(context.Background(), uid, "james", "9m89x0", "browser", 1000, "test"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -617,7 +619,7 @@ func TestDuplicateLinksKeepMaxCommentCount(t *testing.T) {
 func TestEmptyAndNonNumericComments(t *testing.T) {
 	st, h := newTestHandler(t, false)
 	uid := createUser(t, st, "james", "password123")
-	_ = st.InsertAuthCode(uid, "james", "9m89x0", "browser", 1000, "test")
+	_ = st.InsertAuthCode(context.Background(), uid, "james", "9m89x0", "browser", 1000, "test")
 
 	// JSON: empty/whitespace/non-numeric/null/bool/-1 must NOT set lastcommenttime;
 	// explicit 0 MUST set lastcommenttime.
@@ -742,8 +744,8 @@ func TestCORSAndOptionsPreflight(t *testing.T) {
 func TestMultipartFormDataAndBodyLimit(t *testing.T) {
 	st, h := newTestHandler(t, false)
 	uid := createUser(t, st, "james", "password123")
-	_ = st.InsertAuthCode(uid, "james", "9m89x0", "browser", 1000, "test")
-	_ = st.InsertApp("Android App", "for android", "https://example.com/android", "android")
+	_ = st.InsertAuthCode(context.Background(), uid, "james", "9m89x0", "browser", 1000, "test")
+	_ = st.InsertApp(context.Background(), "Android App", "for android", "https://example.com/android", "android")
 
 	makeMultipart := func(t *testing.T, fields map[string]string) (*bytes.Buffer, string) {
 		t.Helper()
@@ -834,7 +836,7 @@ func TestMultipartFormDataAndBodyLimit(t *testing.T) {
 func TestPlaintextUpdateEmptyLinksAndReadEmptyLinks(t *testing.T) {
 	st, h := newTestHandler(t, false)
 	uid := createUser(t, st, "james", "password123")
-	_ = st.InsertAuthCode(uid, "james", "9m89x0", "browser", 1000, "test")
+	_ = st.InsertAuthCode(context.Background(), uid, "james", "9m89x0", "browser", 1000, "test")
 
 	// Update with only comments (no links param).
 	rec := post(t, h, "/api.php", url.Values{
@@ -877,7 +879,7 @@ func TestPlaintextUpdateEmptyLinksAndReadEmptyLinks(t *testing.T) {
 func TestXMLAutoDetectWhitespaceAndBOM(t *testing.T) {
 	st, h := newTestHandler(t, false)
 	uid := createUser(t, st, "james", "password123")
-	_ = st.InsertAuthCode(uid, "james", "9m89x0", "browser", 1000, "test")
+	_ = st.InsertAuthCode(context.Background(), uid, "james", "9m89x0", "browser", 1000, "test")
 
 	xmlWithBOM := "\xef\xbb\xbf \n\t <?xml version=\"1.0\"?>\n" +
 		`<synccit><username>james</username><auth>9m89x0</auth><mode>update</mode>` +
@@ -908,7 +910,7 @@ func TestAuthRateLimitingAndPWSem(t *testing.T) {
 	t.Cleanup(func() { st.Close() })
 
 	uid := createFastUser(t, st, "james", "password123")
-	if err := st.InsertAuthCode(uid, "james", "9m89x0", "browser", 1000, "test"); err != nil {
+	if err := st.InsertAuthCode(context.Background(), uid, "james", "9m89x0", "browser", 1000, "test"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1296,7 +1298,7 @@ func TestRateLimiterCapacityFailClosed(t *testing.T) {
 func TestInputAndBatchLimits(t *testing.T) {
 	st, h := newTestHandler(t, false)
 	uid := createUser(t, st, "james", "password123")
-	_ = st.InsertAuthCode(uid, "james", "9m89x0", "browser", 1000, "test")
+	_ = st.InsertAuthCode(context.Background(), uid, "james", "9m89x0", "browser", 1000, "test")
 
 	// Login to test account API limits too.
 	rec := postJSON(t, h, "/account.php", `{"username":"james","password":"password123","mode":"login"}`)
@@ -1405,7 +1407,7 @@ func TestInputAndBatchLimits(t *testing.T) {
 	if got := decodeResp(t, rec); got.Success != "1 links updated" {
 		t.Fatalf("long link id filter = %+v", got)
 	}
-	links, err := st.ReadLinks(uid, []string{"valid1"})
+	links, err := st.ReadLinks(context.Background(), uid, []string{"valid1"})
 	if err != nil || len(links) != 1 {
 		t.Fatalf("ReadLinks valid1 = %+v, err %v", links, err)
 	}
@@ -1414,3 +1416,760 @@ func TestInputAndBatchLimits(t *testing.T) {
 	}
 }
 
+// mockStore is a fault-injecting in-memory Store for testing API error paths,
+// structured logging, context propagation, and semaphore cancellation without SQLite.
+type mockStore struct {
+	getUserByUsername     func(ctx context.Context, username string) (*store.User, error)
+	createUser            func(ctx context.Context, username, passwordHash, email string, created int64, createdBy, lastIP string) (int64, error)
+	updatePasswordHash    func(ctx context.Context, userID int64, hash string) error
+	insertAuthCode        func(ctx context.Context, userID int64, username, code, description string, created int64, createdBy string) error
+	findAuthCode          func(ctx context.Context, username, code string) (*store.AuthCode, error)
+	listAuthCodesByUserID func(ctx context.Context, userID int64) ([]*store.AuthCode, error)
+	deleteAuthCodes       func(ctx context.Context, userID int64, username string, codes []string) (int64, error)
+	recordLogin           func(ctx context.Context, userID int64, token string, now int64, lastIP string) error
+	findLoginSession      func(ctx context.Context, username, token string) (*store.LoginSession, error)
+	touchAuthCodeUsage    func(ctx context.Context, authCodeID, userID, now int64, lastIP string) error
+	touchLoginUsage       func(ctx context.Context, loginID, userID, now int64, lastIP string) error
+	touchUserActivity     func(ctx context.Context, userID, now int64, lastIP string) error
+	upsertLinks           func(ctx context.Context, userID int64, dev, device string, updates []store.LinkUpdate, now int64) error
+	readLinks             func(ctx context.Context, userID int64, ids []string) ([]*store.Link, error)
+	historyLinks          func(ctx context.Context, userID, since, offset int64) ([]*store.Link, error)
+	recentLinks           func(ctx context.Context, userID int64) ([]*store.Link, error)
+	listApps              func(ctx context.Context, platform string) ([]*store.App, error)
+}
+
+var _ Store = (*mockStore)(nil)
+
+func (m *mockStore) GetUserByUsername(ctx context.Context, username string) (*store.User, error) {
+	if m.getUserByUsername != nil {
+		return m.getUserByUsername(ctx, username)
+	}
+	return nil, store.ErrNotFound
+}
+
+func (m *mockStore) CreateUser(ctx context.Context, username, passwordHash, email string, created int64, createdBy, lastIP string) (int64, error) {
+	if m.createUser != nil {
+		return m.createUser(ctx, username, passwordHash, email, created, createdBy, lastIP)
+	}
+	return 1, nil
+}
+
+func (m *mockStore) UpdatePasswordHash(ctx context.Context, userID int64, hash string) error {
+	if m.updatePasswordHash != nil {
+		return m.updatePasswordHash(ctx, userID, hash)
+	}
+	return nil
+}
+
+func (m *mockStore) InsertAuthCode(ctx context.Context, userID int64, username, code, description string, created int64, createdBy string) error {
+	if m.insertAuthCode != nil {
+		return m.insertAuthCode(ctx, userID, username, code, description, created, createdBy)
+	}
+	return nil
+}
+
+func (m *mockStore) FindAuthCode(ctx context.Context, username, code string) (*store.AuthCode, error) {
+	if m.findAuthCode != nil {
+		return m.findAuthCode(ctx, username, code)
+	}
+	return nil, store.ErrNotFound
+}
+
+func (m *mockStore) ListAuthCodesByUserID(ctx context.Context, userID int64) ([]*store.AuthCode, error) {
+	if m.listAuthCodesByUserID != nil {
+		return m.listAuthCodesByUserID(ctx, userID)
+	}
+	return nil, nil
+}
+
+func (m *mockStore) DeleteAuthCodes(ctx context.Context, userID int64, username string, codes []string) (int64, error) {
+	if m.deleteAuthCodes != nil {
+		return m.deleteAuthCodes(ctx, userID, username, codes)
+	}
+	return int64(len(codes)), nil
+}
+
+func (m *mockStore) RecordLogin(ctx context.Context, userID int64, token string, now int64, lastIP string) error {
+	if m.recordLogin != nil {
+		return m.recordLogin(ctx, userID, token, now, lastIP)
+	}
+	return nil
+}
+
+func (m *mockStore) FindLoginSession(ctx context.Context, username, token string) (*store.LoginSession, error) {
+	if m.findLoginSession != nil {
+		return m.findLoginSession(ctx, username, token)
+	}
+	return nil, store.ErrNotFound
+}
+
+func (m *mockStore) TouchAuthCodeUsage(ctx context.Context, authCodeID, userID, now int64, lastIP string) error {
+	if m.touchAuthCodeUsage != nil {
+		return m.touchAuthCodeUsage(ctx, authCodeID, userID, now, lastIP)
+	}
+	return nil
+}
+
+func (m *mockStore) TouchLoginUsage(ctx context.Context, loginID, userID, now int64, lastIP string) error {
+	if m.touchLoginUsage != nil {
+		return m.touchLoginUsage(ctx, loginID, userID, now, lastIP)
+	}
+	return nil
+}
+
+func (m *mockStore) TouchUserActivity(ctx context.Context, userID, now int64, lastIP string) error {
+	if m.touchUserActivity != nil {
+		return m.touchUserActivity(ctx, userID, now, lastIP)
+	}
+	return nil
+}
+
+func (m *mockStore) UpsertLinks(ctx context.Context, userID int64, dev, device string, updates []store.LinkUpdate, now int64) error {
+	if m.upsertLinks != nil {
+		return m.upsertLinks(ctx, userID, dev, device, updates, now)
+	}
+	return nil
+}
+
+func (m *mockStore) ReadLinks(ctx context.Context, userID int64, ids []string) ([]*store.Link, error) {
+	if m.readLinks != nil {
+		return m.readLinks(ctx, userID, ids)
+	}
+	return nil, nil
+}
+
+func (m *mockStore) HistoryLinks(ctx context.Context, userID, since, offset int64) ([]*store.Link, error) {
+	if m.historyLinks != nil {
+		return m.historyLinks(ctx, userID, since, offset)
+	}
+	return nil, nil
+}
+
+func (m *mockStore) RecentLinks(ctx context.Context, userID int64) ([]*store.Link, error) {
+	if m.recentLinks != nil {
+		return m.recentLinks(ctx, userID)
+	}
+	return nil, nil
+}
+
+func (m *mockStore) ListApps(ctx context.Context, platform string) ([]*store.App, error) {
+	if m.listApps != nil {
+		return m.listApps(ctx, platform)
+	}
+	return nil, nil
+}
+
+func makeFastHash(password string) string {
+	salt := []byte("0123456789abcdef")
+	key := argon2.IDKey([]byte(password), salt, 1, 64, 1, 32)
+	return fmt.Sprintf("$argon2id$v=%d$m=64,t=1,p=1$%s$%s",
+		argon2.Version,
+		base64.RawStdEncoding.EncodeToString(salt),
+		base64.RawStdEncoding.EncodeToString(key))
+}
+
+type logRecord struct {
+	Level string `json:"level"`
+	Msg   string `json:"msg"`
+	Op    string `json:"op"`
+	Err   string `json:"err"`
+}
+
+func decodeLogRecords(t *testing.T, buf *bytes.Buffer) []logRecord {
+	t.Helper()
+	var out []logRecord
+	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec logRecord
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal log line %q: %v", line, err)
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
+func assertLogged(t *testing.T, buf *bytes.Buffer, wantLevel, wantOp, wantErrSubstr string) {
+	t.Helper()
+	recs := decodeLogRecords(t, buf)
+	for _, r := range recs {
+		if r.Level == wantLevel && r.Op == wantOp && strings.Contains(r.Err, wantErrSubstr) {
+			return
+		}
+	}
+	t.Fatalf("missing expected log (level=%s op=%s err~=%q); got:\n%s", wantLevel, wantOp, wantErrSubstr, buf.String())
+}
+
+func TestMockStoreDatabaseErrorsAndLogging(t *testing.T) {
+	errDB := errors.New("db outage")
+	fastHash := makeFastHash("password123")
+	fixedNow := time.Unix(1_700_000_000, 0)
+
+	newMockServer := func(ms *mockStore, allowReg bool) (*bytes.Buffer, http.Handler) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, nil))
+		srv := NewServer(ms, allowReg, WithLogger(logger), WithClock(func() time.Time { return fixedNow }))
+		return &buf, srv.Handler()
+	}
+
+	validAuthCode := func(ctx context.Context, username, code string) (*store.AuthCode, error) {
+		return &store.AuthCode{ID: 10, UserID: 1, Username: "james", AuthHash: "9m89x0", Description: "browser", LastUsed: fixedNow.Unix()}, nil
+	}
+	validSession := func(ctx context.Context, username, token string) (*store.LoginSession, error) {
+		return &store.LoginSession{ID: 20, UserID: 1, LastLogin: fixedNow.Unix()}, nil
+	}
+	validUser := func(ctx context.Context, username string) (*store.User, error) {
+		return &store.User{ID: 1, Username: "james", PasswordHash: fastHash, LastActivity: fixedNow.Unix()}, nil
+	}
+
+	t.Run("checkAuth_FindAuthCode_error_does_not_mask_or_fallback", func(t *testing.T) {
+		getUserCalled := false
+		buf, h := newMockServer(&mockStore{
+			findAuthCode: func(ctx context.Context, username, code string) (*store.AuthCode, error) {
+				return nil, errDB
+			},
+			getUserByUsername: func(ctx context.Context, username string) (*store.User, error) {
+				getUserCalled = true
+				return nil, store.ErrNotFound
+			},
+		}, false)
+		rec := postJSON(t, h, "/api.php", `{"username":"james","auth":"9m89x0","mode":"read","links":[{"id":"111111"}]}`)
+		if got := decodeResp(t, rec); got.Error != "database error" {
+			t.Fatalf("error = %q, want 'database error'", got.Error)
+		}
+		if getUserCalled {
+			t.Fatal("GetUserByUsername should not be called when FindAuthCode fails with DB error")
+		}
+		assertLogged(t, buf, "ERROR", "FindAuthCode", "db outage")
+	})
+
+	t.Run("checkAuth_GetUserByUsername_error_does_not_mask", func(t *testing.T) {
+		buf, h := newMockServer(&mockStore{
+			findAuthCode: func(ctx context.Context, username, code string) (*store.AuthCode, error) {
+				return nil, store.ErrNotFound
+			},
+			getUserByUsername: func(ctx context.Context, username string) (*store.User, error) {
+				return nil, errDB
+			},
+		}, false)
+		rec := postJSON(t, h, "/api.php", `{"username":"james","auth":"password123","mode":"read","links":[{"id":"111111"}]}`)
+		if got := decodeResp(t, rec); got.Error != "database error" {
+			t.Fatalf("error = %q, want 'database error'", got.Error)
+		}
+		assertLogged(t, buf, "ERROR", "GetUserByUsername", "db outage")
+	})
+
+	t.Run("syncAddAuth_GetUserByUsername_error", func(t *testing.T) {
+		buf, h := newMockServer(&mockStore{
+			getUserByUsername: func(ctx context.Context, username string) (*store.User, error) {
+				return nil, errDB
+			},
+		}, false)
+		rec := postJSON(t, h, "/api.php", `{"username":"james","password":"password123","device":"phone","mode":"addauth"}`)
+		if got := decodeResp(t, rec); got.Error != "database error" {
+			t.Fatalf("error = %q, want 'database error'", got.Error)
+		}
+		assertLogged(t, buf, "ERROR", "GetUserByUsername", "db outage")
+	})
+
+	t.Run("syncAddAuth_InsertAuthCode_error", func(t *testing.T) {
+		buf, h := newMockServer(&mockStore{
+			getUserByUsername: validUser,
+			insertAuthCode: func(ctx context.Context, userID int64, username, code, description string, created int64, createdBy string) error {
+				return errDB
+			},
+		}, false)
+		rec := postJSON(t, h, "/api.php", `{"username":"james","password":"password123","device":"phone","mode":"addauth"}`)
+		if got := decodeResp(t, rec); got.Error != "database error" {
+			t.Fatalf("error = %q, want 'database error'", got.Error)
+		}
+		assertLogged(t, buf, "ERROR", "InsertAuthCode", "db outage")
+	})
+
+	t.Run("handleSync_UpsertLinks_error", func(t *testing.T) {
+		buf, h := newMockServer(&mockStore{
+			findAuthCode: validAuthCode,
+			upsertLinks: func(ctx context.Context, userID int64, dev, device string, updates []store.LinkUpdate, now int64) error {
+				return errDB
+			},
+		}, false)
+		rec := postJSON(t, h, "/api.php", `{"username":"james","auth":"9m89x0","mode":"update","links":[{"id":"111111"}]}`)
+		if got := decodeResp(t, rec); got.Error != "database error" {
+			t.Fatalf("error = %q, want 'database error'", got.Error)
+		}
+		assertLogged(t, buf, "ERROR", "UpsertLinks", "db outage")
+	})
+
+	t.Run("handleSync_ReadLinks_error", func(t *testing.T) {
+		buf, h := newMockServer(&mockStore{
+			findAuthCode: validAuthCode,
+			readLinks: func(ctx context.Context, userID int64, ids []string) ([]*store.Link, error) {
+				return nil, errDB
+			},
+		}, false)
+		rec := postJSON(t, h, "/api.php", `{"username":"james","auth":"9m89x0","mode":"read","links":[{"id":"111111"}]}`)
+		if got := decodeResp(t, rec); got.Error != "database error" {
+			t.Fatalf("error = %q, want 'database error'", got.Error)
+		}
+		assertLogged(t, buf, "ERROR", "ReadLinks", "db outage")
+	})
+
+	t.Run("handleSync_HistoryLinks_error", func(t *testing.T) {
+		buf, h := newMockServer(&mockStore{
+			findAuthCode: validAuthCode,
+			historyLinks: func(ctx context.Context, userID, since, offset int64) ([]*store.Link, error) {
+				return nil, errDB
+			},
+		}, false)
+		rec := postJSON(t, h, "/api.php", `{"username":"james","auth":"9m89x0","mode":"history","time":0,"offset":0}`)
+		if got := decodeResp(t, rec); got.Error != "database error" {
+			t.Fatalf("error = %q, want 'database error'", got.Error)
+		}
+		assertLogged(t, buf, "ERROR", "HistoryLinks", "db outage")
+	})
+
+	t.Run("handleSyncPlain_UpsertLinks_error", func(t *testing.T) {
+		buf, h := newMockServer(&mockStore{
+			findAuthCode: validAuthCode,
+			upsertLinks: func(ctx context.Context, userID int64, dev, device string, updates []store.LinkUpdate, now int64) error {
+				return errDB
+			},
+		}, false)
+		rec := post(t, h, "/api.php", url.Values{
+			"username": {"james"}, "auth": {"9m89x0"}, "mode": {"update"}, "links": {"111111"},
+		})
+		if rec.Body.String() != "error: database error" {
+			t.Fatalf("body = %q, want 'error: database error'", rec.Body.String())
+		}
+		assertLogged(t, buf, "ERROR", "UpsertLinks", "db outage")
+	})
+
+	t.Run("handleSyncPlain_ReadLinks_error", func(t *testing.T) {
+		buf, h := newMockServer(&mockStore{
+			findAuthCode: validAuthCode,
+			readLinks: func(ctx context.Context, userID int64, ids []string) ([]*store.Link, error) {
+				return nil, errDB
+			},
+		}, false)
+		rec := post(t, h, "/api.php", url.Values{
+			"username": {"james"}, "auth": {"9m89x0"}, "mode": {"read"}, "links": {"111111"},
+		})
+		if rec.Body.String() != "error: database error" {
+			t.Fatalf("body = %q, want 'error: database error'", rec.Body.String())
+		}
+		assertLogged(t, buf, "ERROR", "ReadLinks", "db outage")
+	})
+
+	t.Run("handleAccount_FindLoginSession_error_not_masked_as_not_authorized", func(t *testing.T) {
+		buf, h := newMockServer(&mockStore{
+			findLoginSession: func(ctx context.Context, username, token string) (*store.LoginSession, error) {
+				return nil, errDB
+			},
+		}, false)
+		rec := postJSON(t, h, "/account.php", `{"username":"james","login":"tok","mode":"devices"}`)
+		if got := decodeResp(t, rec); got.Error != "database error" {
+			t.Fatalf("error = %q, want 'database error'", got.Error)
+		}
+		assertLogged(t, buf, "ERROR", "FindLoginSession", "db outage")
+	})
+
+	t.Run("handleAccount_RecentLinks_error", func(t *testing.T) {
+		buf, h := newMockServer(&mockStore{
+			findLoginSession: validSession,
+			recentLinks: func(ctx context.Context, userID int64) ([]*store.Link, error) {
+				return nil, errDB
+			},
+		}, false)
+		rec := postJSON(t, h, "/account.php", `{"username":"james","login":"tok","mode":"history"}`)
+		if got := decodeResp(t, rec); got.Error != "database error" {
+			t.Fatalf("error = %q, want 'database error'", got.Error)
+		}
+		assertLogged(t, buf, "ERROR", "RecentLinks", "db outage")
+	})
+
+	t.Run("handleAccount_ListAuthCodesByUserID_error", func(t *testing.T) {
+		buf, h := newMockServer(&mockStore{
+			findLoginSession: validSession,
+			listAuthCodesByUserID: func(ctx context.Context, userID int64) ([]*store.AuthCode, error) {
+				return nil, errDB
+			},
+		}, false)
+		rec := postJSON(t, h, "/account.php", `{"username":"james","login":"tok","mode":"devices"}`)
+		if got := decodeResp(t, rec); got.Error != "database error" {
+			t.Fatalf("error = %q, want 'database error'", got.Error)
+		}
+		assertLogged(t, buf, "ERROR", "ListAuthCodesByUserID", "db outage")
+	})
+
+	t.Run("handleAccount_addAuthCode_error", func(t *testing.T) {
+		buf, h := newMockServer(&mockStore{
+			findLoginSession: validSession,
+			insertAuthCode: func(ctx context.Context, userID int64, username, code, description string, created int64, createdBy string) error {
+				return errDB
+			},
+		}, false)
+		rec := postJSON(t, h, "/account.php", `{"username":"james","login":"tok","device":"phone","mode":"addauth"}`)
+		if got := decodeResp(t, rec); got.Error != "database error" {
+			t.Fatalf("error = %q, want 'database error'", got.Error)
+		}
+		assertLogged(t, buf, "ERROR", "InsertAuthCode", "db outage")
+	})
+
+	t.Run("handleAccount_DeleteAuthCodes_error_warns_and_preserves_wire_response", func(t *testing.T) {
+		buf, h := newMockServer(&mockStore{
+			findLoginSession: validSession,
+			deleteAuthCodes: func(ctx context.Context, userID int64, username string, codes []string) (int64, error) {
+				return 0, errDB
+			},
+		}, false)
+		rec := postJSON(t, h, "/account.php",
+			`{"username":"james","login":"tok","mode":"delete","devices":[{"id":"aaa111"},{"id":"bbb222"}]}`)
+		if got := decodeResp(t, rec); got.Success != "2 links updated" {
+			t.Fatalf("delete success = %q, want '2 links updated'", got.Success)
+		}
+		assertLogged(t, buf, "WARN", "DeleteAuthCodes", "db outage")
+	})
+
+	t.Run("accountLogin_GetUserByUsername_error", func(t *testing.T) {
+		buf, h := newMockServer(&mockStore{
+			getUserByUsername: func(ctx context.Context, username string) (*store.User, error) {
+				return nil, errDB
+			},
+		}, false)
+		rec := postJSON(t, h, "/account.php", `{"username":"james","password":"password123","mode":"login"}`)
+		if got := decodeResp(t, rec); got.Error != "database error" {
+			t.Fatalf("error = %q, want 'database error'", got.Error)
+		}
+		assertLogged(t, buf, "ERROR", "GetUserByUsername", "db outage")
+	})
+
+	t.Run("accountLogin_RecordLogin_error", func(t *testing.T) {
+		buf, h := newMockServer(&mockStore{
+			getUserByUsername: validUser,
+			recordLogin: func(ctx context.Context, userID int64, token string, now int64, lastIP string) error {
+				return errDB
+			},
+		}, false)
+		rec := postJSON(t, h, "/account.php", `{"username":"james","password":"password123","mode":"login"}`)
+		if got := decodeResp(t, rec); got.Error != "database error" {
+			t.Fatalf("error = %q, want 'database error'", got.Error)
+		}
+		assertLogged(t, buf, "ERROR", "RecordLogin", "db outage")
+	})
+
+	t.Run("createAccount_CreateUser_error", func(t *testing.T) {
+		buf, h := newMockServer(&mockStore{
+			createUser: func(ctx context.Context, username, passwordHash, email string, created int64, createdBy, lastIP string) (int64, error) {
+				return 0, errDB
+			},
+		}, true)
+		rec := postJSON(t, h, "/api.php", `{"username":"newuser","password":"password123","mode":"create"}`)
+		if got := decodeResp(t, rec); got.Error != "database error" {
+			t.Fatalf("error = %q, want 'database error'", got.Error)
+		}
+		assertLogged(t, buf, "ERROR", "CreateUser", "db outage")
+	})
+
+	t.Run("handleApps_ListApps_error_logs_and_returns_empty_array", func(t *testing.T) {
+		buf, h := newMockServer(&mockStore{
+			listApps: func(ctx context.Context, platform string) ([]*store.App, error) {
+				return nil, errDB
+			},
+		}, false)
+		rec := post(t, h, "/api/apps.php", url.Values{})
+		if rec.Code != http.StatusOK || rec.Body.String() != "[]" {
+			t.Fatalf("apps error response = %d %q, want 200 []", rec.Code, rec.Body.String())
+		}
+		assertLogged(t, buf, "ERROR", "ListApps", "db outage")
+	})
+
+	t.Run("legacy_rehash_UpdatePasswordHash_error_logs_warn_and_succeeds", func(t *testing.T) {
+		buf, h := newMockServer(&mockStore{
+			getUserByUsername: func(ctx context.Context, username string) (*store.User, error) {
+				return &store.User{ID: 1, Username: "legacy", PasswordHash: legacyStored}, nil
+			},
+			updatePasswordHash: func(ctx context.Context, userID int64, hash string) error {
+				return errDB
+			},
+		}, false)
+		rec := postJSON(t, h, "/account.php",
+			`{"username":"legacy","password":"`+legacyPassword+`","mode":"login"}`)
+		if got := decodeResp(t, rec); got.Success != "login hash added" {
+			t.Fatalf("legacy login with rehash failure = %+v", got)
+		}
+		assertLogged(t, buf, "WARN", "UpdatePasswordHash", "db outage")
+	})
+
+	t.Run("touch_errors_log_warn_and_never_fail_requests", func(t *testing.T) {
+		buf, h := newMockServer(&mockStore{
+			findAuthCode: func(ctx context.Context, username, code string) (*store.AuthCode, error) {
+				if code == "9m89x0" {
+					return &store.AuthCode{ID: 10, UserID: 1, Username: "james", AuthHash: "9m89x0", Description: "browser", LastUsed: 0}, nil
+				}
+				return nil, store.ErrNotFound
+			},
+			getUserByUsername: func(ctx context.Context, username string) (*store.User, error) {
+				return &store.User{ID: 1, Username: "james", PasswordHash: fastHash, LastActivity: 0}, nil
+			},
+			findLoginSession: func(ctx context.Context, username, token string) (*store.LoginSession, error) {
+				return &store.LoginSession{ID: 20, UserID: 1, LastLogin: 0}, nil
+			},
+			touchAuthCodeUsage: func(ctx context.Context, authCodeID, userID, now int64, lastIP string) error {
+				return errors.New("touch authcode err")
+			},
+			touchUserActivity: func(ctx context.Context, userID, now int64, lastIP string) error {
+				return errors.New("touch user err")
+			},
+			touchLoginUsage: func(ctx context.Context, loginID, userID, now int64, lastIP string) error {
+				return errors.New("touch login err")
+			},
+		}, false)
+
+		rec := postJSON(t, h, "/api.php", `{"username":"james","auth":"9m89x0","mode":"update","links":[{"id":"111111"}]}`)
+		if got := decodeResp(t, rec); got.Success != "1 links updated" {
+			t.Fatalf("authcode touch fail = %+v", got)
+		}
+		assertLogged(t, buf, "WARN", "TouchAuthCodeUsage", "touch authcode err")
+		buf.Reset()
+
+		rec = postJSON(t, h, "/api.php", `{"username":"james","auth":"password123","mode":"update","links":[{"id":"222222"}]}`)
+		if got := decodeResp(t, rec); got.Success != "1 links updated" {
+			t.Fatalf("user touch fail = %+v", got)
+		}
+		assertLogged(t, buf, "WARN", "TouchUserActivity", "touch user err")
+		buf.Reset()
+
+		rec = postJSON(t, h, "/account.php", `{"username":"james","login":"tok","mode":"devices"}`)
+		if rec.Body.String() != "[]" {
+			t.Fatalf("login touch fail = %q", rec.Body.String())
+		}
+		assertLogged(t, buf, "WARN", "TouchLoginUsage", "touch login err")
+	})
+
+	t.Run("request_context_propagated_to_store_and_pwSem_cancellation", func(t *testing.T) {
+		type ctxKey struct{}
+		var gotVal any
+		ctx, cancel := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, "req-trace-123"))
+
+		ms := &mockStore{
+			getUserByUsername: func(c context.Context, username string) (*store.User, error) {
+				gotVal = c.Value(ctxKey{})
+				// Cancel right after user lookup so acquirePWSem hits <-ctx.Done().
+				cancel()
+				return &store.User{ID: 1, Username: "james", PasswordHash: fastHash}, nil
+			},
+		}
+		srv := NewServer(ms, false, WithLogger(slog.New(slog.DiscardHandler)), WithLogger(nil), WithClock(nil))
+		for range cap(srv.pwSem) {
+			srv.pwSem <- struct{}{}
+		}
+		defer func() {
+			for range cap(srv.pwSem) {
+				<-srv.pwSem
+			}
+		}()
+
+		req := httptest.NewRequest(http.MethodPost, "/account.php",
+			strings.NewReader(url.Values{"data": {`{"username":"james","password":"password123","mode":"login"}`}}.Encode())).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+
+		if gotVal != "req-trace-123" {
+			t.Fatalf("store ctx value = %v, want req-trace-123", gotVal)
+		}
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("pwSem cancel status = %d, want 503", rec.Code)
+		}
+		if len(srv.authLimiter.buckets) != 0 {
+			t.Fatalf("pwSem cancel left %d rate-limit buckets, want 0", len(srv.authLimiter.buckets))
+		}
+	})
+}
+
+func TestWithClockDeterministicTimestampsAndThrottling(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	ctx := context.Background()
+	cur := time.Unix(1_700_000_000, 0)
+	srv := NewServer(st, true,
+		WithClock(func() time.Time { return cur }),
+		WithLogger(slog.New(slog.DiscardHandler)),
+	)
+	h := srv.Handler()
+
+	// 1. Account creation uses injected clock for user.Created.
+	rec := postJSONFromIP(t, h, "/api.php", "10.0.0.1:1111",
+		`{"username":"alice","password":"password123","dev":"cli","mode":"create"}`)
+	if got := decodeResp(t, rec); got.Success != "account created" {
+		t.Fatalf("create = %+v", got)
+	}
+	u, err := st.GetUserByUsername(ctx, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Created != 1_700_000_000 {
+		t.Fatalf("user.Created = %d, want 1700000000", u.Created)
+	}
+
+	// 2. addauth uses injected clock for authcode.Created.
+	cur = cur.Add(60 * time.Second) // 1700000060
+	rec = postJSONFromIP(t, h, "/api.php", "10.0.0.2:2222",
+		`{"username":"alice","password":"password123","device":"laptop","dev":"app","mode":"addauth"}`)
+	addResp := decodeResp(t, rec)
+	if addResp.Success != "device key added" {
+		t.Fatalf("addauth = %+v", addResp)
+	}
+	code := addResp.Auth
+	ac, err := st.FindAuthCode(ctx, "alice", code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ac.Created != 1_700_000_060 || ac.LastUsed != 0 {
+		t.Fatalf("authcode after addauth = %+v, want Created=1700000060 LastUsed=0", ac)
+	}
+
+	// 3. First sync with auth code writes exact lastvisit AND touches lastused/lastactivity/lastip.
+	cur = cur.Add(120 * time.Second) // 1700000180
+	tFirstSync := cur.Unix()
+	rec = postJSONFromIP(t, h, "/api.php", "10.0.1.1:3333",
+		`{"username":"alice","auth":"`+code+`","mode":"update","links":[{"id":"clk001"}]}`)
+	if got := decodeResp(t, rec); got.Success != "1 links updated" {
+		t.Fatalf("first sync = %+v", got)
+	}
+	items := decodeRead(t, postJSONFromIP(t, h, "/api.php", "10.0.1.1:3333",
+		`{"username":"alice","auth":"`+code+`","mode":"read","links":[{"id":"clk001"}]}`))
+	if len(items) != 1 || items[0].LastVisit != strconv.FormatInt(tFirstSync, 10) {
+		t.Fatalf("read lastvisit = %+v, want %d", items, tFirstSync)
+	}
+	ac, _ = st.FindAuthCode(ctx, "alice", code)
+	u, _ = st.GetUserByUsername(ctx, "alice")
+	if ac.LastUsed != tFirstSync || u.LastActivity != tFirstSync || u.LastIP != "10.0.1.1" {
+		t.Fatalf("after first authcode sync: ac.LastUsed=%d u.LastActivity=%d u.LastIP=%q, want %d / %d / 10.0.1.1",
+			ac.LastUsed, u.LastActivity, u.LastIP, tFirstSync, tFirstSync)
+	}
+
+	// 4. Sync 10 minutes later from a different IP does NOT touch (throttled).
+	cur = cur.Add(10 * time.Minute)
+	rec = postJSONFromIP(t, h, "/api.php", "10.0.1.2:3333",
+		`{"username":"alice","auth":"`+code+`","mode":"read","links":[{"id":"clk001"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("10m sync status = %d", rec.Code)
+	}
+	ac, _ = st.FindAuthCode(ctx, "alice", code)
+	u, _ = st.GetUserByUsername(ctx, "alice")
+	if ac.LastUsed != tFirstSync || u.LastActivity != tFirstSync || u.LastIP != "10.0.1.1" {
+		t.Fatalf("10m later should be throttled: ac.LastUsed=%d u.LastActivity=%d u.LastIP=%q",
+			ac.LastUsed, u.LastActivity, u.LastIP)
+	}
+
+	// 5. Sync 2 hours later DOES touch lastused/lastactivity/lastip.
+	cur = cur.Add(2 * time.Hour)
+	tLater := cur.Unix()
+	rec = postJSONFromIP(t, h, "/api.php", "10.0.1.3:3333",
+		`{"username":"alice","auth":"`+code+`","mode":"read","links":[{"id":"clk001"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("2h sync status = %d", rec.Code)
+	}
+	ac, _ = st.FindAuthCode(ctx, "alice", code)
+	u, _ = st.GetUserByUsername(ctx, "alice")
+	if ac.LastUsed != tLater || u.LastActivity != tLater || u.LastIP != "10.0.1.3" {
+		t.Fatalf("2h later should touch: ac.LastUsed=%d u.LastActivity=%d u.LastIP=%q, want %d / %d / 10.0.1.3",
+			ac.LastUsed, u.LastActivity, u.LastIP, tLater, tLater)
+	}
+
+	// 6. Password fallback in checkAuth throttles TouchUserActivity: first use updates,
+	// 10 min later does NOT write, 2 hours later updates.
+	createFastUser(t, st, "bob", "password123")
+	tBob1 := cur.Unix()
+	rec = postJSONFromIP(t, h, "/api.php", "10.0.2.1:4444",
+		`{"username":"bob","auth":"password123","mode":"update","links":[{"id":"bob001"}]}`)
+	if got := decodeResp(t, rec); got.Success != "1 links updated" {
+		t.Fatalf("bob first fallback sync = %+v", got)
+	}
+	bob, _ := st.GetUserByUsername(ctx, "bob")
+	if bob.LastActivity != tBob1 || bob.LastIP != "10.0.2.1" {
+		t.Fatalf("bob after first fallback: LastActivity=%d LastIP=%q, want %d / 10.0.2.1",
+			bob.LastActivity, bob.LastIP, tBob1)
+	}
+
+	cur = cur.Add(10 * time.Minute)
+	rec = postJSONFromIP(t, h, "/api.php", "10.0.2.2:4444",
+		`{"username":"bob","auth":"password123","mode":"read","links":[{"id":"bob001"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bob 10m sync status = %d", rec.Code)
+	}
+	bob, _ = st.GetUserByUsername(ctx, "bob")
+	if bob.LastActivity != tBob1 || bob.LastIP != "10.0.2.1" {
+		t.Fatalf("bob 10m later should be throttled: LastActivity=%d LastIP=%q", bob.LastActivity, bob.LastIP)
+	}
+
+	cur = cur.Add(2 * time.Hour)
+	tBob2 := cur.Unix()
+	rec = postJSONFromIP(t, h, "/api.php", "10.0.2.3:4444",
+		`{"username":"bob","auth":"password123","mode":"read","links":[{"id":"bob001"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bob 2h sync status = %d", rec.Code)
+	}
+	bob, _ = st.GetUserByUsername(ctx, "bob")
+	if bob.LastActivity != tBob2 || bob.LastIP != "10.0.2.3" {
+		t.Fatalf("bob 2h later should touch: LastActivity=%d LastIP=%q, want %d / 10.0.2.3",
+			bob.LastActivity, bob.LastIP, tBob2)
+	}
+
+	// 7. accountLogin atomically updates user.lastlogin, user.lastactivity, user.lastip,
+	// and subsequent account API calls throttle TouchLoginUsage (10m no-op, 2h updates).
+	cur = cur.Add(30 * time.Second)
+	tLogin := cur.Unix()
+	rec = postJSONFromIP(t, h, "/account.php", "10.0.3.1:5555",
+		`{"username":"bob","password":"password123","mode":"login"}`)
+	loginResp := decodeResp(t, rec)
+	if loginResp.Success != "login hash added" {
+		t.Fatalf("accountLogin = %+v", loginResp)
+	}
+	token := loginResp.Login
+	bob, _ = st.GetUserByUsername(ctx, "bob")
+	sess, err := st.FindLoginSession(ctx, "bob", token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bob.LastLogin != tLogin || bob.LastActivity != tLogin || bob.LastIP != "10.0.3.1" || sess.LastLogin != tLogin {
+		t.Fatalf("after login: bob=(%d,%d,%q) sess.LastLogin=%d, want %d / 10.0.3.1",
+			bob.LastLogin, bob.LastActivity, bob.LastIP, sess.LastLogin, tLogin)
+	}
+
+	// 10 minutes later: throttled (no write).
+	cur = cur.Add(10 * time.Minute)
+	rec = postJSONFromIP(t, h, "/account.php", "10.0.3.2:5555",
+		`{"username":"bob","login":"`+token+`","mode":"devices"}`)
+	if rec.Body.String() != "[]" {
+		t.Fatalf("account devices 10m = %q", rec.Body.String())
+	}
+	bob, _ = st.GetUserByUsername(ctx, "bob")
+	sess, _ = st.FindLoginSession(ctx, "bob", token)
+	if sess.LastLogin != tLogin || bob.LastActivity != tLogin || bob.LastIP != "10.0.3.1" {
+		t.Fatalf("account 10m later should be throttled: sess.LastLogin=%d bob=(%d,%q)",
+			sess.LastLogin, bob.LastActivity, bob.LastIP)
+	}
+
+	// 2 hours later: updates sess.LastLogin, bob.LastActivity, bob.LastIP.
+	cur = cur.Add(2 * time.Hour)
+	tAccountLater := cur.Unix()
+	rec = postJSONFromIP(t, h, "/account.php", "10.0.3.3:5555",
+		`{"username":"bob","login":"`+token+`","mode":"devices"}`)
+	if rec.Body.String() != "[]" {
+		t.Fatalf("account devices 2h = %q", rec.Body.String())
+	}
+	bob, _ = st.GetUserByUsername(ctx, "bob")
+	sess, _ = st.FindLoginSession(ctx, "bob", token)
+	if sess.LastLogin != tAccountLater || bob.LastActivity != tAccountLater || bob.LastIP != "10.0.3.3" {
+		t.Fatalf("account 2h later should touch: sess.LastLogin=%d bob=(%d,%q), want %d / 10.0.3.3",
+			sess.LastLogin, bob.LastActivity, bob.LastIP, tAccountLater)
+	}
+}

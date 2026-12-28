@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -32,7 +33,7 @@ func benchHandlerWithLinks(b *testing.B) http.Handler {
 	b.Helper()
 	st, h := newTestHandler(b, false)
 	uid := createUser(b, st, "james", "password123")
-	if err := st.InsertAuthCode(uid, "james", "9m89x0", "test device", 1000, "test"); err != nil {
+	if err := st.InsertAuthCode(context.Background(), uid, "james", "9m89x0", "test device", 1000, "test"); err != nil {
 		b.Fatal(err)
 	}
 	// Seed the four links once, outside the timed section.

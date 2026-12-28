@@ -15,6 +15,7 @@ import (
 	"encoding/json/v2"
 	"encoding/xml"
 	"errors"
+	"log/slog"
 	"math"
 	"mime"
 	"net"
@@ -30,14 +31,38 @@ import (
 )
 
 const (
-	maxRequestBodyBytes  = 2 << 20 // 2 MiB
-	maxLinksPerRequest   = 5000
-	maxDevicesPerRequest = 500
-	maxDevLen            = 128
-	maxDeviceLen         = 128
-	maxLinkIDLen         = 64
-	maxAuthCodeRetries   = 5
+	maxRequestBodyBytes   = 2 << 20 // 2 MiB
+	maxLinksPerRequest    = 5000
+	maxDevicesPerRequest  = 500
+	maxDevLen             = 128
+	maxDeviceLen          = 128
+	maxLinkIDLen          = 64
+	maxAuthCodeRetries    = 5
+	activityTouchInterval = 3600 // seconds between activity timestamp writes
 )
+
+// Store is the persistence contract required by Server.
+type Store interface {
+	GetUserByUsername(ctx context.Context, username string) (*store.User, error)
+	CreateUser(ctx context.Context, username, passwordHash, email string, created int64, createdBy, lastIP string) (int64, error)
+	UpdatePasswordHash(ctx context.Context, userID int64, hash string) error
+	InsertAuthCode(ctx context.Context, userID int64, username, code, description string, created int64, createdBy string) error
+	FindAuthCode(ctx context.Context, username, code string) (*store.AuthCode, error)
+	ListAuthCodesByUserID(ctx context.Context, userID int64) ([]*store.AuthCode, error)
+	DeleteAuthCodes(ctx context.Context, userID int64, username string, codes []string) (int64, error)
+	RecordLogin(ctx context.Context, userID int64, token string, now int64, lastIP string) error
+	FindLoginSession(ctx context.Context, username, token string) (*store.LoginSession, error)
+	TouchAuthCodeUsage(ctx context.Context, authCodeID, userID, now int64, lastIP string) error
+	TouchLoginUsage(ctx context.Context, loginID, userID, now int64, lastIP string) error
+	TouchUserActivity(ctx context.Context, userID, now int64, lastIP string) error
+	UpsertLinks(ctx context.Context, userID int64, dev, device string, updates []store.LinkUpdate, now int64) error
+	ReadLinks(ctx context.Context, userID int64, ids []string) ([]*store.Link, error)
+	HistoryLinks(ctx context.Context, userID, since, offset int64) ([]*store.Link, error)
+	RecentLinks(ctx context.Context, userID int64) ([]*store.Link, error)
+	ListApps(ctx context.Context, platform string) ([]*store.App, error)
+}
+
+var _ Store = (*store.Store)(nil)
 
 // Output formats, mirroring the original type=json / type=xml / plain text.
 type format int
@@ -48,23 +73,66 @@ const (
 	formatText
 )
 
+// Option configures optional Server dependencies.
+type Option func(*Server)
+
+// WithLogger sets the structured logger used by Server. A nil logger is ignored.
+func WithLogger(l *slog.Logger) Option {
+	return func(s *Server) {
+		if l != nil {
+			s.logger = l
+		}
+	}
+}
+
+// WithClock sets the clock function used by Server and its rate limiter.
+// A nil function is ignored.
+func WithClock(fn func() time.Time) Option {
+	return func(s *Server) {
+		if fn != nil {
+			s.now = fn
+			if s.authLimiter != nil {
+				s.authLimiter.nowFunc = fn
+				s.authLimiter.lastPrune = fn()
+			}
+		}
+	}
+}
+
 // Server is the synccit API server.
 type Server struct {
-	store             *store.Store
+	store             Store
 	allowRegistration bool
+	logger            *slog.Logger
+	now               func() time.Time
 	pwSem             chan struct{}
 	authLimiter       *rateLimiter
 }
 
 // NewServer builds a Server over the given store.
-func NewServer(st *store.Store, allowRegistration bool) *Server {
+func NewServer(st Store, allowRegistration bool, opts ...Option) *Server {
 	semCap := max(2, min(4, runtime.NumCPU()))
-	return &Server{
+	s := &Server{
 		store:             st,
 		allowRegistration: allowRegistration,
+		logger:            slog.Default(),
+		now:               time.Now,
 		pwSem:             make(chan struct{}, semCap),
 		authLimiter:       newRateLimiter(defaultAuthRateWindow),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
+}
+
+func (s *Server) nowUnix() int64 {
+	if s.now != nil {
+		return s.now().Unix()
+	}
+	return time.Now().Unix()
 }
 
 func withCORS(next http.Handler) http.Handler {
@@ -575,7 +643,11 @@ func (s *Server) verifyPasswordRateLimited(r *http.Request, u *store.User, usern
 		refund()
 		if legacy {
 			if h, err := auth.HashPassword(password); err == nil {
-				_ = s.store.UpdatePasswordHash(u.ID, h)
+				if err := s.store.UpdatePasswordHash(r.Context(), u.ID, h); err != nil {
+					s.logger.Warn("update password hash failed", "op", "UpdatePasswordHash", "err", err)
+				}
+			} else {
+				s.logger.Warn("rehash legacy password failed", "op", "HashPassword", "err", err)
 			}
 		}
 		return true, false, 0, false
@@ -589,6 +661,15 @@ func (s *Server) hashPassword(ctx context.Context, password string) (string, err
 	}
 	defer s.releasePWSem()
 	return auth.HashPassword(password)
+}
+
+func (s *Server) writeStoreError(w http.ResponseWriter, f format, msg, op string, err error) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		writeErrorStatus(w, http.StatusServiceUnavailable, f, "request canceled")
+		return
+	}
+	s.logger.Error(msg, "op", op, "err", err)
+	writeError(w, f, "database error")
 }
 
 // createAccount implements the shared create mode of both APIs, including
@@ -620,15 +701,19 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request, req *requ
 			writeErrorStatus(w, http.StatusServiceUnavailable, f, "request canceled")
 			return
 		}
+		s.logger.Error("hash password failed", "op", "HashPassword", "err", err)
 		writeError(w, f, "database error")
 		return
 	}
-	_, err = s.store.CreateUser(req.Username, hash, req.Email, nowUnix(), req.Dev, remoteIP(r))
+	_, err = s.store.CreateUser(r.Context(), req.Username, hash, req.Email, s.nowUnix(), req.Dev, remoteIP(r))
 	if err != nil {
 		if store.IsUniqueViolation(err) {
 			writeError(w, f, "username already exists")
 		} else {
-			writeError(w, f, "database error")
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				refundReg()
+			}
+			s.writeStoreError(w, f, "create user failed", "CreateUser", err)
 		}
 		return
 	}
@@ -637,14 +722,14 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request, req *requ
 
 // addAuthCode generates and stores a device auth code for a user, retrying on
 // unique-key collisions.
-func (s *Server) addAuthCode(userID int64, username, device, dev string) (string, error) {
+func (s *Server) addAuthCode(ctx context.Context, userID int64, username, device, dev string) (string, error) {
 	var lastErr error
 	for range maxAuthCodeRetries {
 		code, err := auth.GenerateAuthCode()
 		if err != nil {
 			return "", err
 		}
-		err = s.store.InsertAuthCode(userID, username, code, device, nowUnix(), dev)
+		err = s.store.InsertAuthCode(ctx, userID, username, code, device, s.nowUnix(), dev)
 		if err == nil {
 			return code, nil
 		}

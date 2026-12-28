@@ -13,11 +13,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -81,6 +83,17 @@ func Run(args []string, in io.Reader, out, errOut io.Writer) int {
 
 // ---- serve ----
 
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (sw *syncWriter) Write(p []byte) (int, error) {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	return sw.w.Write(p)
+}
+
 func runServe(args []string, out, errOut io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -88,9 +101,10 @@ func runServe(args []string, out, errOut io.Writer) int {
 }
 
 func runServeWithContext(ctx context.Context, onShutdown func(), args []string, out, errOut io.Writer) int {
+	safeErr := &syncWriter{w: errOut}
 	cfg := config.FromEnv()
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	fs.SetOutput(errOut)
+	fs.SetOutput(safeErr)
 	dbPath := fs.String("db", cfg.DBPath, "SQLite database path")
 	addr := fs.String("addr", cfg.Addr, "listen address")
 	allowReg := fs.Bool("allow-registration", cfg.AllowRegistration, "allow API account creation")
@@ -98,7 +112,7 @@ func runServeWithContext(ctx context.Context, onShutdown func(), args []string, 
 		return 2
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(errOut, "unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
+		fmt.Fprintf(safeErr, "unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
 		return 2
 	}
 	cfg.DBPath = *dbPath
@@ -107,27 +121,28 @@ func runServeWithContext(ctx context.Context, onShutdown func(), args []string, 
 
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {
-		fmt.Fprintf(errOut, "open database: %v\n", err)
+		fmt.Fprintf(safeErr, "open database: %v\n", err)
 		return 1
 	}
 	defer st.Close()
 
 	ln, err := net.Listen("tcp", cfg.Addr)
 	if err != nil {
-		fmt.Fprintf(errOut, "serve: %v\n", err)
+		fmt.Fprintf(safeErr, "serve: %v\n", err)
 		return 1
 	}
 	defer ln.Close()
 
+	logger := slog.New(slog.NewTextHandler(safeErr, nil))
 	server := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           api.NewServer(st, cfg.AllowRegistration).Handler(),
+		Handler:           api.NewServer(st, cfg.AllowRegistration, api.WithLogger(logger)).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-	fmt.Fprintf(errOut, "synccit listening on %s (db %s, registration %s)\n",
+	fmt.Fprintf(safeErr, "synccit listening on %s (db %s, registration %s)\n",
 		ln.Addr().String(), cfg.DBPath, map[bool]string{true: "open", false: "locked (CLI only)"}[cfg.AllowRegistration])
 
 	errCh := make(chan error, 1)
@@ -138,7 +153,7 @@ func runServeWithContext(ctx context.Context, onShutdown func(), args []string, 
 	select {
 	case err := <-errCh:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			fmt.Fprintf(errOut, "serve: %v\n", err)
+			fmt.Fprintf(safeErr, "serve: %v\n", err)
 			return 1
 		}
 		return 0
@@ -146,16 +161,16 @@ func runServeWithContext(ctx context.Context, onShutdown func(), args []string, 
 		if onShutdown != nil {
 			onShutdown()
 		}
-		fmt.Fprintln(errOut, "shutting down...")
+		fmt.Fprintln(safeErr, "shutting down...")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := server.Shutdown(shutdownCtx); err != nil {
 			_ = server.Close()
-			fmt.Fprintf(errOut, "shutdown: %v\n", err)
+			fmt.Fprintf(safeErr, "shutdown: %v\n", err)
 			return 1
 		}
 		if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
-			fmt.Fprintf(errOut, "serve: %v\n", err)
+			fmt.Fprintf(safeErr, "serve: %v\n", err)
 			return 1
 		}
 		return 0
@@ -292,6 +307,7 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 		fmt.Fprint(errOut, usageText)
 		return 2
 	}
+	ctx := context.Background()
 	sub := args[0]
 	rest := args[1:]
 
@@ -326,7 +342,7 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 			if st == nil {
 				return 1
 			}
-			_, err := st.GetUserByUsername(username)
+			_, err := st.GetUserByUsername(ctx, username)
 			if err == nil {
 				fmt.Fprintln(errOut, "username already exists")
 				return 1
@@ -350,7 +366,7 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 			if st == nil {
 				return 1
 			}
-			_, err := st.GetUserByUsername(username)
+			_, err := st.GetUserByUsername(ctx, username)
 			if err == nil {
 				fmt.Fprintln(errOut, "username already exists")
 				return 1
@@ -365,7 +381,7 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "hash password: %v\n", err)
 			return 1
 		}
-		id, err := st.CreateUser(username, hash, email, time.Now().Unix(), "cli", "")
+		id, err := st.CreateUser(ctx, username, hash, email, time.Now().Unix(), "cli", "")
 		if err != nil {
 			if store.IsUniqueViolation(err) {
 				fmt.Fprintln(errOut, "username already exists")
@@ -383,7 +399,7 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 			return 1
 		}
 		defer st.Close()
-		users, err := st.ListUsers()
+		users, err := st.ListUsers(ctx)
 		if err != nil {
 			fmt.Fprintf(errOut, "list users: %v\n", err)
 			return 1
@@ -414,7 +430,7 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 			return 1
 		}
 		defer st.Close()
-		u, err := st.GetUserByUsername(username)
+		u, err := st.GetUserByUsername(ctx, username)
 		if errors.Is(err, store.ErrNotFound) {
 			fmt.Fprintln(errOut, "user not found")
 			return 1
@@ -437,7 +453,7 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "hash password: %v\n", err)
 			return 1
 		}
-		if err := st.UpdatePasswordAndRevokeLogins(u.ID, hash); err != nil {
+		if err := st.UpdatePasswordAndRevokeLogins(ctx, u.ID, hash); err != nil {
 			fmt.Fprintf(errOut, "update password: %v\n", err)
 			return 1
 		}
@@ -455,7 +471,7 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 			return 1
 		}
 		defer st.Close()
-		u, err := st.GetUserByUsername(username)
+		u, err := st.GetUserByUsername(ctx, username)
 		if errors.Is(err, store.ErrNotFound) {
 			fmt.Fprintln(errOut, "user not found")
 			return 1
@@ -464,7 +480,7 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "lookup user: %v\n", err)
 			return 1
 		}
-		if err := st.DeleteUserCascade(u.ID); err != nil {
+		if err := st.DeleteUserCascade(ctx, u.ID); err != nil {
 			fmt.Fprintf(errOut, "delete user: %v\n", err)
 			return 1
 		}
@@ -482,6 +498,7 @@ func runDevice(args []string, out, errOut io.Writer) int {
 		fmt.Fprint(errOut, usageText)
 		return 2
 	}
+	ctx := context.Background()
 	sub := args[0]
 	rest := args[1:]
 
@@ -498,7 +515,7 @@ func runDevice(args []string, out, errOut io.Writer) int {
 			return 1
 		}
 		defer st.Close()
-		u, err := st.GetUserByUsername(username)
+		u, err := st.GetUserByUsername(ctx, username)
 		if errors.Is(err, store.ErrNotFound) {
 			fmt.Fprintln(errOut, "user not found")
 			return 1
@@ -515,7 +532,7 @@ func runDevice(args []string, out, errOut io.Writer) int {
 				fmt.Fprintf(errOut, "generate code: %v\n", err)
 				return 1
 			}
-			err = st.InsertAuthCode(u.ID, u.Username, code, deviceName, time.Now().Unix(), "cli")
+			err = st.InsertAuthCode(ctx, u.ID, u.Username, code, deviceName, time.Now().Unix(), "cli")
 			if err == nil {
 				break
 			}
@@ -542,7 +559,7 @@ func runDevice(args []string, out, errOut io.Writer) int {
 			return 1
 		}
 		defer st.Close()
-		if _, err := st.GetUserByUsername(username); err != nil {
+		if _, err := st.GetUserByUsername(ctx, username); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				fmt.Fprintln(errOut, "user not found")
 			} else {
@@ -550,7 +567,7 @@ func runDevice(args []string, out, errOut io.Writer) int {
 			}
 			return 1
 		}
-		codes, err := st.ListAuthCodesByUsername(username)
+		codes, err := st.ListAuthCodesByUsername(ctx, username)
 		if err != nil {
 			fmt.Fprintf(errOut, "list devices: %v\n", err)
 			return 1
@@ -572,7 +589,7 @@ func runDevice(args []string, out, errOut io.Writer) int {
 			return 1
 		}
 		defer st.Close()
-		u, err := st.GetUserByUsername(username)
+		u, err := st.GetUserByUsername(ctx, username)
 		if errors.Is(err, store.ErrNotFound) {
 			fmt.Fprintln(errOut, "user not found")
 			return 1
@@ -581,7 +598,7 @@ func runDevice(args []string, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "lookup user: %v\n", err)
 			return 1
 		}
-		n, err := st.DeleteAuthCode(u.ID, u.Username, code)
+		n, err := st.DeleteAuthCode(ctx, u.ID, u.Username, code)
 		if err != nil {
 			fmt.Fprintf(errOut, "revoke device: %v\n", err)
 			return 1
