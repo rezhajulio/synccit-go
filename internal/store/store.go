@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -236,6 +237,28 @@ func (s *Store) Close() error {
 		writeErr = s.writeDB.Close()
 	}
 	return errors.Join(readErr, writeErr)
+}
+
+// Ping verifies that the database read pool can read the schema and that the
+// write pool is not closed or broken. The write-pool check is bounded to 500ms
+// and treats a timeout while the parent context is still active as a busy
+// write queue rather than an unhealthy database.
+func (s *Store) Ping(ctx context.Context) error {
+	var n int
+	if err := s.readDB.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema`).Scan(&n); err != nil {
+		return err
+	}
+	if s.writeDB != s.readDB {
+		wctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer cancel()
+		if err := s.writeDB.QueryRowContext(wctx, `SELECT count(*) FROM sqlite_schema`).Scan(&n); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+				return nil
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 // ErrNotFound is returned by lookups with no matching row.

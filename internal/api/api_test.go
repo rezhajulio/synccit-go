@@ -14,6 +14,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"strconv"
@@ -1419,6 +1420,8 @@ func TestInputAndBatchLimits(t *testing.T) {
 // mockStore is a fault-injecting in-memory Store for testing API error paths,
 // structured logging, context propagation, and semaphore cancellation without SQLite.
 type mockStore struct {
+	ping                  func(ctx context.Context) error
+	pingErr               error
 	getUserByUsername     func(ctx context.Context, username string) (*store.User, error)
 	createUser            func(ctx context.Context, username, passwordHash, email string, created int64, createdBy, lastIP string) (int64, error)
 	updatePasswordHash    func(ctx context.Context, userID int64, hash string) error
@@ -1439,6 +1442,13 @@ type mockStore struct {
 }
 
 var _ Store = (*mockStore)(nil)
+
+func (m *mockStore) Ping(ctx context.Context) error {
+	if m.ping != nil {
+		return m.ping(ctx)
+	}
+	return m.pingErr
+}
 
 func (m *mockStore) GetUserByUsername(ctx context.Context, username string) (*store.User, error) {
 	if m.getUserByUsername != nil {
@@ -2172,4 +2182,411 @@ func TestWithClockDeterministicTimestampsAndThrottling(t *testing.T) {
 		t.Fatalf("account 2h later should touch: sess.LastLogin=%d bob=(%d,%q), want %d / 10.0.3.3",
 			sess.LastLogin, bob.LastActivity, bob.LastIP, tAccountLater)
 	}
+}
+
+func TestHealthz(t *testing.T) {
+	t.Run("ok_GET_and_HEAD", func(t *testing.T) {
+		_, h := newTestHandler(t, false)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /healthz status = %d, want 200", rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+			t.Fatalf("GET /healthz Content-Type = %q, want application/json", ct)
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("GET /healthz Cache-Control = %q, want no-store", cc)
+		}
+		if body := rec.Body.String(); body != `{"status":"ok"}` {
+			t.Fatalf("GET /healthz body = %q, want %q", body, `{"status":"ok"}`)
+		}
+
+		headRec := httptest.NewRecorder()
+		headReq := httptest.NewRequest(http.MethodHead, "/healthz", nil)
+		h.ServeHTTP(headRec, headReq)
+		if headRec.Code != http.StatusOK {
+			t.Fatalf("HEAD /healthz status = %d, want 200", headRec.Code)
+		}
+		if ct := headRec.Header().Get("Content-Type"); ct != "application/json" {
+			t.Fatalf("HEAD /healthz Content-Type = %q, want application/json", ct)
+		}
+		if cc := headRec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("HEAD /healthz Cache-Control = %q, want no-store", cc)
+		}
+		if headRec.Body.Len() != 0 {
+			t.Fatalf("HEAD /healthz body = %q, want empty", headRec.Body.String())
+		}
+	})
+
+	t.Run("ping_error_returns_503_and_logs", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, nil))
+		ms := &mockStore{pingErr: errors.New("sqlite unavailable")}
+		h := NewServer(ms, false, WithLogger(logger)).Handler()
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("GET /healthz error status = %d, want 503", rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+			t.Fatalf("GET /healthz error Content-Type = %q, want application/json", ct)
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("GET /healthz error Cache-Control = %q, want no-store", cc)
+		}
+		if body := rec.Body.String(); body != `{"status":"error"}` {
+			t.Fatalf("GET /healthz error body = %q, want %q", body, `{"status":"error"}`)
+		}
+		assertLogged(t, &buf, "ERROR", "ping", "sqlite unavailable")
+		recs := decodeLogRecords(t, &buf)
+		if len(recs) != 1 || recs[0].Msg != "health check failed" {
+			t.Fatalf("unexpected log records: %+v", recs)
+		}
+
+		headRec := httptest.NewRecorder()
+		headReq := httptest.NewRequest(http.MethodHead, "/healthz", nil)
+		h.ServeHTTP(headRec, headReq)
+		if headRec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("HEAD /healthz error status = %d, want 503", headRec.Code)
+		}
+		if cc := headRec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("HEAD /healthz error Cache-Control = %q, want no-store", cc)
+		}
+		if headRec.Body.Len() != 0 {
+			t.Fatalf("HEAD /healthz error body = %q, want empty", headRec.Body.String())
+		}
+	})
+}
+
+func TestTrustedProxiesClientIPAndRateLimitIsolation(t *testing.T) {
+	ctx := context.Background()
+
+	postWithHeaders := func(t *testing.T, h http.Handler, path, remoteAddr string, headers http.Header, payload string) *httptest.ResponseRecorder {
+		t.Helper()
+		form := url.Values{"data": {payload}, "type": {"json"}}
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		for k, vals := range headers {
+			for _, v := range vals {
+				req.Header.Add(k, v)
+			}
+		}
+		req.RemoteAddr = remoteAddr
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	t.Run("untrusted_peer_ignores_forwarded_headers_for_lastip_and_ratelimit", func(t *testing.T) {
+		st, err := store.Open(filepath.Join(t.TempDir(), "untrusted.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { st.Close() })
+
+		srv := NewServer(st, true,
+			WithLogger(slog.New(slog.DiscardHandler)),
+			WithTrustedProxies([]netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}),
+		)
+		h := srv.Handler()
+
+		hdr := http.Header{
+			"X-Forwarded-For": {"203.0.113.50"},
+			"X-Real-Ip":       {"203.0.113.51"},
+		}
+		rec := postWithHeaders(t, h, "/api.php", "198.51.100.7:4321", hdr,
+			`{"username":"alice","password":"password123","dev":"test","mode":"create"}`)
+		if got := decodeResp(t, rec); got.Success != "account created" {
+			t.Fatalf("create = %+v", got)
+		}
+		u, err := st.GetUserByUsername(ctx, "alice")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if u.LastIP != "198.51.100.7" {
+			t.Fatalf("untrusted peer LastIP = %q, want 198.51.100.7", u.LastIP)
+		}
+
+		// Failed logins from the same untrusted peer with rotating spoofed XFF
+		// headers must still hit the peer's rate limit.
+		createFastUser(t, st, "target", "correctpass")
+		for i := range defaultAuthIPUserLimit {
+			spoofHdr := http.Header{
+				"X-Forwarded-For": {fmt.Sprintf("203.0.113.%d", i+1)},
+				"X-Real-Ip":       {fmt.Sprintf("203.0.113.%d", i+100)},
+			}
+			rec := postWithHeaders(t, h, "/account.php", "198.51.100.9:5000", spoofHdr,
+				`{"username":"target","password":"wrong","mode":"login"}`)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("attempt %d status = %d, want 200", i+1, rec.Code)
+			}
+		}
+		blocked := postWithHeaders(t, h, "/account.php", "198.51.100.9:5000",
+			http.Header{"X-Forwarded-For": {"203.0.113.250"}},
+			`{"username":"target","password":"wrong","mode":"login"}`)
+		if blocked.Code != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 for untrusted peer spoofing XFF, got %d (%s)", blocked.Code, blocked.Body.String())
+		}
+	})
+
+	t.Run("trusted_proxy_clientIP_extraction_cases", func(t *testing.T) {
+		proxies := []netip.Prefix{
+			netip.MustParsePrefix("127.0.0.1/32"),
+			netip.MustParsePrefix("10.0.0.0/8"),
+			netip.MustParsePrefix("fe80::/10"),
+		}
+		srv := NewServer(&mockStore{}, false, WithTrustedProxies(proxies))
+		// Mutate caller slice after construction to confirm defensive cloning.
+		proxies[0] = netip.MustParsePrefix("192.0.2.0/24")
+
+		cases := []struct {
+			name       string
+			remoteAddr string
+			headers    http.Header
+			want       string
+		}{
+			{
+				name:       "single_hop_xff",
+				remoteAddr: "127.0.0.1:1234",
+				headers:    http.Header{"X-Forwarded-For": {"203.0.113.5"}},
+				want:       "203.0.113.5",
+			},
+			{
+				name:       "multi_hop_with_spoofed_prefix",
+				remoteAddr: "127.0.0.1:1234",
+				headers:    http.Header{"X-Forwarded-For": {"1.1.1.1, 203.0.113.5, 10.0.0.2"}},
+				want:       "203.0.113.5",
+			},
+			{
+				name:       "multiple_xff_header_lines",
+				remoteAddr: "127.0.0.1:1234",
+				headers:    http.Header{"X-Forwarded-For": {"1.1.1.1", "203.0.113.9, 10.0.0.2"}},
+				want:       "203.0.113.9",
+			},
+			{
+				name:       "trailing_comma_xff",
+				remoteAddr: "127.0.0.1:1234",
+				headers:    http.Header{"X-Forwarded-For": {"203.0.113.5, "}},
+				want:       "203.0.113.5",
+			},
+			{
+				name:       "leading_repeated_and_trailing_commas_xff",
+				remoteAddr: "127.0.0.1:1234",
+				headers:    http.Header{"X-Forwarded-For": {", 203.0.113.5, , 10.0.0.2,"}},
+				want:       "203.0.113.5",
+			},
+			{
+				name:       "all_trusted_xff_returns_peer",
+				remoteAddr: "127.0.0.1:1234",
+				headers:    http.Header{"X-Forwarded-For": {"10.0.0.1, 10.0.0.2"}},
+				want:       "127.0.0.1",
+			},
+			{
+				name:       "malformed_rightmost_hop_falls_back_to_peer",
+				remoteAddr: "127.0.0.1:1234",
+				headers: http.Header{
+					"X-Forwarded-For": {"1.1.1.1, garbage"},
+					"X-Real-Ip":       {"203.0.113.77"},
+				},
+				want: "127.0.0.1",
+			},
+			{
+				name:       "x_real_ip_fallback_when_xff_absent",
+				remoteAddr: "127.0.0.1:1234",
+				headers:    http.Header{"X-Real-Ip": {"203.0.113.88"}},
+				want:       "203.0.113.88",
+			},
+			{
+				name:       "x_real_ip_fallback_when_xff_blank",
+				remoteAddr: "127.0.0.1:1234",
+				headers: http.Header{
+					"X-Forwarded-For": {"   "},
+					"X-Real-Ip":       {"203.0.113.89"},
+				},
+				want: "203.0.113.89",
+			},
+			{
+				name:       "x_real_ip_fallback_when_xff_only_commas",
+				remoteAddr: "127.0.0.1:1234",
+				headers: http.Header{
+					"X-Forwarded-For": {" , , "},
+					"X-Real-Ip":       {"203.0.113.90"},
+				},
+				want: "203.0.113.90",
+			},
+			{
+				name:       "ipv4_mapped_ipv6_peer_matches_ipv4_trusted_proxy",
+				remoteAddr: "[::ffff:127.0.0.1]:1234",
+				headers:    http.Header{"X-Forwarded-For": {"203.0.113.42"}},
+				want:       "203.0.113.42",
+			},
+			{
+				name:       "zoned_ipv6_peer_matches_trusted_prefix_with_zoned_xff",
+				remoteAddr: "[fe80::1%eth0]:1234",
+				headers:    http.Header{"X-Forwarded-For": {"2001:db8::1%eth0"}},
+				want:       "2001:db8::1",
+			},
+			{
+				name:       "zoned_ipv6_peer_skips_zoned_trusted_hop_in_xff",
+				remoteAddr: "[fe80::1%eth0]:1234",
+				headers:    http.Header{"X-Forwarded-For": {"2001:db8::1%eth0, fe80::2%eth0"}},
+				want:       "2001:db8::1",
+			},
+			{
+				name:       "zoned_ipv6_peer_all_trusted_zoned_xff_returns_peer_without_zone",
+				remoteAddr: "[fe80::1%eth0]:1234",
+				headers:    http.Header{"X-Forwarded-For": {"fe80::2%eth0"}},
+				want:       "fe80::1",
+			},
+			{
+				name:       "zoned_ipv6_x_real_ip_normalized_without_zone",
+				remoteAddr: "[fe80::1%eth0]:1234",
+				headers:    http.Header{"X-Real-Ip": {"2001:db8::9%eth0"}},
+				want:       "2001:db8::9",
+			},
+			{
+				name:       "untrusted_zoned_ipv6_peer_normalized_without_zone",
+				remoteAddr: "[2001:db8::5%eth0]:1234",
+				headers:    http.Header{"X-Forwarded-For": {"203.0.113.5"}},
+				want:       "2001:db8::5",
+			},
+			{
+				name:       "untrusted_peer_even_if_xff_present",
+				remoteAddr: "198.51.100.2:1234",
+				headers:    http.Header{"X-Forwarded-For": {"203.0.113.5"}},
+				want:       "198.51.100.2",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "/api.php", nil)
+				req.RemoteAddr = tc.remoteAddr
+				for k, vals := range tc.headers {
+					for _, v := range vals {
+						req.Header.Add(k, v)
+					}
+				}
+				if got := srv.clientIP(req); got != tc.want {
+					t.Fatalf("clientIP() = %q, want %q", got, tc.want)
+				}
+			})
+		}
+
+		// Verify WithTrustedProxies normalizes IPv4-mapped IPv6 prefixes >= /96,
+		// strips zones, and skips invalid or < /96 IPv4-mapped IPv6 prefixes.
+		mappedSrv := NewServer(&mockStore{}, false, WithTrustedProxies([]netip.Prefix{
+			{},
+			netip.MustParsePrefix("::ffff:10.0.0.1/64"),
+			netip.MustParsePrefix("::ffff:127.0.0.1/128"),
+			netip.PrefixFrom(netip.MustParseAddr("fe80::1%eth0"), 10),
+		}))
+		req := httptest.NewRequest(http.MethodPost, "/api.php", nil)
+		req.RemoteAddr = "127.0.0.1:9999"
+		req.Header.Set("X-Forwarded-For", "203.0.113.55")
+		if got := mappedSrv.clientIP(req); got != "203.0.113.55" {
+			t.Fatalf("mapped trusted prefix clientIP() = %q, want 203.0.113.55", got)
+		}
+		reqShort := httptest.NewRequest(http.MethodPost, "/api.php", nil)
+		reqShort.RemoteAddr = "10.0.0.1:9999"
+		reqShort.Header.Set("X-Forwarded-For", "203.0.113.56")
+		if got := mappedSrv.clientIP(reqShort); got != "10.0.0.1" {
+			t.Fatalf("<96 mapped prefix should be skipped; clientIP() = %q, want 10.0.0.1", got)
+		}
+		reqZoned := httptest.NewRequest(http.MethodPost, "/api.php", nil)
+		reqZoned.RemoteAddr = "[fe80::5%eth0]:9999"
+		reqZoned.Header.Set("X-Forwarded-For", "2001:db8::2%eth0")
+		if got := mappedSrv.clientIP(reqZoned); got != "2001:db8::2" {
+			t.Fatalf("zoned trusted prefix clientIP() = %q, want 2001:db8::2", got)
+		}
+	})
+
+	t.Run("lastip_recorded_on_create_and_login_and_ratelimit_isolated", func(t *testing.T) {
+		st, err := store.Open(filepath.Join(t.TempDir(), "trusted.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { st.Close() })
+
+		srv := NewServer(st, true,
+			WithLogger(slog.New(slog.DiscardHandler)),
+			WithTrustedProxies([]netip.Prefix{
+				netip.MustParsePrefix("127.0.0.1/32"),
+				netip.MustParsePrefix("10.0.0.0/8"),
+			}),
+		)
+		h := srv.Handler()
+
+		// 1. Account creation via trusted proxy records forwarded client IP as lastip.
+		rec := postWithHeaders(t, h, "/api.php", "127.0.0.1:5000",
+			http.Header{"X-Forwarded-For": {"203.0.113.5"}},
+			`{"username":"proxied","password":"password123","dev":"test","mode":"create"}`)
+		if got := decodeResp(t, rec); got.Success != "account created" {
+			t.Fatalf("create = %+v", got)
+		}
+		u, err := st.GetUserByUsername(ctx, "proxied")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if u.LastIP != "203.0.113.5" {
+			t.Fatalf("create LastIP = %q, want 203.0.113.5", u.LastIP)
+		}
+
+		// 2. Login via trusted proxy chain records forwarded client IP as lastip.
+		rec = postWithHeaders(t, h, "/account.php", "127.0.0.1:5001",
+			http.Header{"X-Forwarded-For": {"1.1.1.1, 203.0.113.6, 10.0.0.2"}},
+			`{"username":"proxied","password":"password123","mode":"login"}`)
+		if got := decodeResp(t, rec); got.Success != "login hash added" {
+			t.Fatalf("login = %+v", got)
+		}
+		u, err = st.GetUserByUsername(ctx, "proxied")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if u.LastIP != "203.0.113.6" {
+			t.Fatalf("login LastIP = %q, want 203.0.113.6", u.LastIP)
+		}
+
+		// 3. Rate-limit isolation behind the same trusted proxy:
+		// 30 failed password logins from 203.0.113.10 hit 429, while 203.0.113.20
+		// through the same proxy 127.0.0.1 still succeeds.
+		createFastUser(t, st, "victim", "secretpass1")
+		for i := range defaultAuthIPUserLimit {
+			rec := postWithHeaders(t, h, "/account.php", "127.0.0.1:6000",
+				http.Header{"X-Forwarded-For": {"203.0.113.10"}},
+				`{"username":"victim","password":"wrong","mode":"login"}`)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("client A attempt %d status = %d, want 200", i+1, rec.Code)
+			}
+		}
+
+		recBlocked := postWithHeaders(t, h, "/account.php", "127.0.0.1:6000",
+			http.Header{"X-Forwarded-For": {"203.0.113.10"}},
+			`{"username":"victim","password":"secretpass1","mode":"login"}`)
+		if recBlocked.Code != http.StatusTooManyRequests {
+			t.Fatalf("client A after 30 failures status = %d, want 429", recBlocked.Code)
+		}
+
+		recOther := postWithHeaders(t, h, "/account.php", "127.0.0.1:6000",
+			http.Header{"X-Forwarded-For": {"203.0.113.20"}},
+			`{"username":"victim","password":"secretpass1","mode":"login"}`)
+		if recOther.Code != http.StatusOK {
+			t.Fatalf("client B through same proxy status = %d, want 200 (%s)", recOther.Code, recOther.Body.String())
+		}
+		if got := decodeResp(t, recOther); got.Success != "login hash added" {
+			t.Fatalf("client B login = %+v, want login hash added", got)
+		}
+		victim, err := st.GetUserByUsername(ctx, "victim")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if victim.LastIP != "203.0.113.20" {
+			t.Fatalf("victim LastIP = %q, want 203.0.113.20", victim.LastIP)
+		}
+	})
 }

@@ -13,5 +13,6 @@ USER synccit
 ENV SYNCCIT_DB=/data/synccit.db SYNCCIT_ADDR=:8080
 VOLUME /data
 EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 CMD ["synccit", "healthcheck"]
 ENTRYPOINT ["synccit"]
 CMD ["serve"]
