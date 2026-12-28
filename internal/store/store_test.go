@@ -1678,11 +1678,14 @@ func TestPing(t *testing.T) {
 		}
 		defer tx.Rollback()
 
+		pingCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+
 		start := time.Now()
-		if err := st.Ping(ctx); err != nil {
+		if err := st.Ping(pingCtx); err != nil {
 			t.Fatalf("Ping while writeDB is busy failed: %v", err)
 		}
-		if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		if elapsed := time.Since(start); elapsed >= 1500*time.Millisecond {
 			t.Fatalf("Ping blocked for %v while writeDB was busy, want bounded ~500ms", elapsed)
 		}
 	})
