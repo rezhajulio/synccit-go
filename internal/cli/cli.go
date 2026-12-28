@@ -9,6 +9,7 @@ package cli
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -65,7 +67,7 @@ Examples:
 
 // peelLeadingDB consumes leading --db <path> / --db=<path> flags from args.
 // It returns the last db value seen, whether --db was present, the remaining
-// args, and an error if a trailing --db has no value.
+// args, and an error if a trailing --db has no value or an empty value.
 func peelLeadingDB(args []string) (db string, set bool, rest []string, err error) {
 	rest = args
 	for len(rest) > 0 {
@@ -73,13 +75,20 @@ func peelLeadingDB(args []string) (db string, set bool, rest []string, err error
 			if len(rest) < 2 {
 				return "", false, nil, errors.New("flag requires a value: --db")
 			}
+			if strings.TrimSpace(rest[1]) == "" {
+				return "", false, nil, errors.New("--db path cannot be empty")
+			}
 			db = rest[1]
 			set = true
 			rest = rest[2:]
 			continue
 		}
 		if strings.HasPrefix(rest[0], "--db=") {
-			db = strings.TrimPrefix(rest[0], "--db=")
+			val := strings.TrimPrefix(rest[0], "--db=")
+			if strings.TrimSpace(val) == "" {
+				return "", false, nil, errors.New("--db path cannot be empty")
+			}
+			db = val
 			set = true
 			rest = rest[1:]
 			continue
@@ -130,12 +139,14 @@ func Run(args []string, in io.Reader, out, errOut io.Writer) int {
 // ---- healthcheck ----
 
 func healthcheckURL(addr string) (string, error) {
+	addr = strings.TrimSpace(addr)
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return "", fmt.Errorf("invalid address %q: %w", addr, err)
 	}
-	if port == "" {
-		return "", fmt.Errorf("invalid address %q: missing port", addr)
+	p, err := strconv.Atoi(port)
+	if err != nil || p < 1 || p > 65535 || strings.HasPrefix(port, "+") {
+		return "", fmt.Errorf("invalid address %q: invalid port %q", addr, port)
 	}
 	switch host {
 	case "", "0.0.0.0":
@@ -143,20 +154,29 @@ func healthcheckURL(addr string) (string, error) {
 	case "::":
 		host = "::1"
 	}
-	return "http://" + net.JoinHostPort(host, port) + "/healthz", nil
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(p)) + "/healthz", nil
 }
 
 func runHealthcheck(args []string, out, errOut io.Writer) int {
-	cfg, err := config.FromEnv()
-	if err != nil {
-		fmt.Fprintf(errOut, "config: %v\n", err)
-		return 2
+	defaultAddr := ":8080"
+	if v := os.Getenv("SYNCCIT_ADDR"); v != "" {
+		defaultAddr = v
 	}
 	fs := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	addr := fs.String("addr", cfg.Addr, "server listen address")
-	_ = fs.String("db", cfg.DBPath, "SQLite database path (unused)")
+	addr := fs.String("addr", defaultAddr, "server listen address")
+	dbPath := fs.String("db", "", "SQLite database path (unused)")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	var dbSet bool
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "db" {
+			dbSet = true
+		}
+	})
+	if dbSet && strings.TrimSpace(*dbPath) == "" {
+		fmt.Fprintln(errOut, "--db path cannot be empty")
 		return 2
 	}
 	if fs.NArg() > 0 {
@@ -180,10 +200,21 @@ func runHealthcheck(args []string, out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "healthcheck: %v\n", err)
 		return 1
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		fmt.Fprintf(errOut, "healthcheck: unexpected status %s\n", resp.Status)
+		return 1
+	}
+	if readErr != nil {
+		fmt.Fprintf(errOut, "healthcheck: read response: %v\n", readErr)
+		return 1
+	}
+	var payload struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil || payload.Status != "ok" {
+		fmt.Fprintln(errOut, "healthcheck: unexpected response body")
 		return 1
 	}
 	return 0
@@ -228,12 +259,19 @@ func runServeWithContext(ctx context.Context, onShutdown func(), args []string, 
 		fmt.Fprintf(safeErr, "unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
 		return 2
 	}
-	var trustedProxiesSet bool
+	var dbSet, trustedProxiesSet bool
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "trusted-proxies" {
+		switch f.Name {
+		case "db":
+			dbSet = true
+		case "trusted-proxies":
 			trustedProxiesSet = true
 		}
 	})
+	if dbSet && strings.TrimSpace(*dbPath) == "" {
+		fmt.Fprintln(safeErr, "--db path cannot be empty")
+		return 2
+	}
 	if trustedProxiesSet {
 		proxies, err := config.ParseTrustedProxies(*trustedProxiesFlag)
 		if err != nil {
@@ -274,8 +312,17 @@ func runServeWithContext(ctx context.Context, onShutdown func(), args []string, 
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-	fmt.Fprintf(safeErr, "synccit listening on %s (db %s, registration %s)\n",
-		ln.Addr().String(), cfg.DBPath, map[bool]string{true: "open", false: "locked (CLI only)"}[cfg.AllowRegistration])
+	regStatus := "locked (CLI only)"
+	if cfg.AllowRegistration {
+		regStatus = "open"
+	}
+	if len(cfg.TrustedProxies) > 0 {
+		fmt.Fprintf(safeErr, "synccit listening on %s (db %s, registration %s, trusted-proxies %d)\n",
+			ln.Addr().String(), cfg.DBPath, regStatus, len(cfg.TrustedProxies))
+	} else {
+		fmt.Fprintf(safeErr, "synccit listening on %s (db %s, registration %s)\n",
+			ln.Addr().String(), cfg.DBPath, regStatus)
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -332,6 +379,9 @@ func splitArgs(args []string, valueFlags map[string]*string, boolFlags map[strin
 		if eq := strings.Index(name, "="); eq >= 0 {
 			key, val := name[:eq], name[eq+1:]
 			if dst, ok := valueFlags[key]; ok {
+				if key == "db" && strings.TrimSpace(val) == "" {
+					return nil, nil, errors.New("--db path cannot be empty")
+				}
 				*dst = val
 				set[key] = true
 			} else if dst, ok := boolFlags[key]; ok {
@@ -354,6 +404,9 @@ func splitArgs(args []string, valueFlags map[string]*string, boolFlags map[strin
 				return nil, nil, fmt.Errorf("flag requires a value: --%s", name)
 			}
 			i++
+			if name == "db" && strings.TrimSpace(args[i]) == "" {
+				return nil, nil, errors.New("--db path cannot be empty")
+			}
 			*dst = args[i]
 			set[name] = true
 			continue
@@ -369,15 +422,14 @@ func splitArgs(args []string, valueFlags map[string]*string, boolFlags map[strin
 }
 
 func openStore(dbOverride string, errOut io.Writer) (*store.Store, int) {
-	cfg, err := config.FromEnv()
-	if err != nil {
-		fmt.Fprintf(errOut, "config: %v\n", err)
-		return nil, 2
+	dbPath := "./synccit.db"
+	if v := os.Getenv("SYNCCIT_DB"); v != "" {
+		dbPath = v
 	}
 	if dbOverride != "" {
-		cfg.DBPath = dbOverride
+		dbPath = dbOverride
 	}
-	st, err := store.Open(cfg.DBPath)
+	st, err := store.Open(dbPath)
 	if err != nil {
 		fmt.Fprintf(errOut, "open database: %v\n", err)
 		return nil, 1

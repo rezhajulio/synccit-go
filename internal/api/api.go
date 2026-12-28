@@ -114,10 +114,20 @@ func WithTrustedProxies(prefixes []netip.Prefix) Option {
 			if !p.IsValid() {
 				continue
 			}
-			if p.Addr().Is4In6() && p.Bits() >= 96 {
-				p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+			addr := p.Addr().WithZone("")
+			if addr.Is4In6() {
+				if p.Bits() < 96 {
+					continue
+				}
+				p = netip.PrefixFrom(addr.Unmap(), p.Bits()-96)
+			} else {
+				p = netip.PrefixFrom(addr, p.Bits())
 			}
 			normalized = append(normalized, p.Masked())
+		}
+		if len(normalized) == 0 {
+			s.trustedProxies = nil
+			return
 		}
 		s.trustedProxies = normalized
 	}
@@ -191,6 +201,7 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	if err := s.store.Ping(r.Context()); err != nil {
 		s.logger.Error("health check failed", "op", "ping", "err", err)
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -613,7 +624,7 @@ func remoteIP(r *http.Request) string {
 }
 
 func (s *Server) isTrustedProxy(addr netip.Addr) bool {
-	addr = addr.Unmap()
+	addr = addr.WithZone("").Unmap()
 	for _, p := range s.trustedProxies {
 		if p.Contains(addr) {
 			return true
@@ -628,42 +639,38 @@ func (s *Server) clientIP(r *http.Request) string {
 	if err != nil {
 		return rawHost
 	}
-	peerAddr = peerAddr.Unmap()
+	peerAddr = peerAddr.WithZone("").Unmap()
 	if len(s.trustedProxies) == 0 || !s.isTrustedProxy(peerAddr) {
 		return peerAddr.String()
 	}
 
 	var tokens []string
 	for _, hv := range r.Header.Values("X-Forwarded-For") {
-		if strings.TrimSpace(hv) == "" {
-			continue
-		}
 		for _, part := range strings.Split(hv, ",") {
-			tokens = append(tokens, strings.TrimSpace(part))
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			tokens = append(tokens, part)
 		}
 	}
 	if len(tokens) > 0 {
-		var lastValid netip.Addr
 		for i := len(tokens) - 1; i >= 0; i-- {
 			addr, err := netip.ParseAddr(tokens[i])
 			if err != nil {
 				return peerAddr.String()
 			}
-			addr = addr.Unmap()
+			addr = addr.WithZone("").Unmap()
 			if !s.isTrustedProxy(addr) {
 				return addr.String()
 			}
-			lastValid = addr
-		}
-		if lastValid.IsValid() {
-			return lastValid.String()
 		}
 		return peerAddr.String()
 	}
 
 	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
 		if addr, err := netip.ParseAddr(xri); err == nil {
-			return addr.Unmap().String()
+			return addr.WithZone("").Unmap().String()
 		}
 	}
 

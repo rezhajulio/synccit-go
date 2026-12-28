@@ -57,13 +57,21 @@ Environment variables; CLI flags override them.
 | `SYNCCIT_ALLOW_REGISTRATION` | `--allow-registration` | disabled       | `true`/`1` enables API `mode=create`                                      |
 | `SYNCCIT_TRUSTED_PROXIES`    | `--trusted-proxies`    | none           | Comma-separated trusted proxy IPs/CIDRs for `X-Forwarded-For`/`X-Real-IP` |
 
-All CLI subcommands read `SYNCCIT_DB` for the database path and accept
-`--db <path>` (before or after the subcommand) to override it.
+- All CLI subcommands read `SYNCCIT_DB` for the database path and accept
+  `--db <path>` (before or after the subcommand) to override it.
+- `SYNCCIT_ALLOW_REGISTRATION` accepts `strconv.ParseBool` values
+  (`true`/`false`/`1`/`0`, case-insensitive); invalid values abort `serve`
+  startup.
+- When `SYNCCIT_TRUSTED_PROXIES` is configured, the reverse proxy must set or
+  append `X-Forwarded-For` (if your proxy only sets `X-Real-IP`, strip
+  client-supplied `X-Forwarded-For` so clients cannot spoof it).
+- Inside Docker, change the listen port via `SYNCCIT_ADDR` (not `serve --addr`)
+  so the built-in `HEALTHCHECK` probes the same port.
 
 ## CLI reference
 
 ```
-synccit serve [--db <path>] [--addr <addr>] [--allow-registration] [--trusted-proxies <cidrs>]
+synccit [serve] [--db <path>] [--addr <addr>] [--allow-registration] [--trusted-proxies <cidrs>]
 synccit healthcheck [--addr <addr>]
 synccit [--db <path>] user add <username> [--email <email>] [--password <pw> | --password-stdin]
 synccit [--db <path>] user list
@@ -75,9 +83,13 @@ synccit [--db <path>] device revoke <username> <code>
 synccit help
 ```
 
+Running `synccit --db <path>` (or any serve flags) with no subcommand defaults
+to `serve`.
+
 `synccit healthcheck [--addr <addr>]` probes `GET /healthz` on the configured
 listen address (defaulting to `SYNCCIT_ADDR` / `:8080`) and exits `0` on HTTP
-`200 OK`; it is used as the container `HEALTHCHECK` in the `Dockerfile`.
+`200 OK` with `{"status":"ok"}`; it is used as the container `HEALTHCHECK` in
+the `Dockerfile`.
 
 Without `--password` or `--password-stdin`, `user add` / `user passwd` prompt
 (hidden input on a terminal, with confirmation); `--password-stdin` reads one

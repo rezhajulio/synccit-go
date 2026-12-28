@@ -34,11 +34,21 @@ func ParseTrustedProxies(raw string) ([]netip.Prefix, error) {
 			continue
 		}
 
+		if strings.Contains(part, "%") {
+			return nil, fmt.Errorf("invalid trusted proxy %q: IPv6 zone IDs are not supported", part)
+		}
+
 		if p, err := netip.ParsePrefix(part); err == nil {
-			if p.Addr().Is4In6() && p.Bits() >= 96 {
-				p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+			if p.Addr().Is4In6() && p.Bits() < 96 {
+				return nil, fmt.Errorf("invalid trusted proxy %q: IPv4-mapped IPv6 prefix length must be >= 96", part)
 			}
-			prefixes = append(prefixes, p.Masked())
+			if p != p.Masked() {
+				return nil, fmt.Errorf("invalid trusted proxy %q: CIDR must not have host bits set (use %s)", part, p.Masked())
+			}
+			if p.Addr().Is4In6() {
+				p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96).Masked()
+			}
+			prefixes = append(prefixes, p)
 			continue
 		}
 

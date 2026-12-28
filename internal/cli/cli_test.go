@@ -564,34 +564,94 @@ func TestCLIGlobalDBFlag(t *testing.T) {
 	}
 }
 
+func TestCLIEmptyDBFlagRejected(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "emptydb.db")
+	t.Setenv("SYNCCIT_DB", dbPath)
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"serve trailing --db empty", []string{"serve", "--db", ""}},
+		{"serve trailing --db= empty", []string{"serve", "--db="}},
+		{"serve trailing --db whitespace", []string{"serve", "--db", "   "}},
+		{"serve leading --db empty", []string{"--db", "", "serve"}},
+		{"serve implicit --db empty", []string{"--db", ""}},
+		{"serve implicit --addr --db empty", []string{"--addr", "127.0.0.1:0", "--db", ""}},
+		{"user add leading --db empty", []string{"--db", "", "user", "add", "alice", "--password", "secret123"}},
+		{"user add after user --db empty", []string{"user", "--db", "", "add", "alice", "--password", "secret123"}},
+		{"user add trailing --db empty", []string{"user", "add", "alice", "--password", "secret123", "--db", ""}},
+		{"user add trailing --db= empty", []string{"user", "add", "alice", "--password", "secret123", "--db="}},
+		{"user list leading --db empty", []string{"--db", "", "user", "list"}},
+		{"user list trailing --db empty", []string{"user", "list", "--db", ""}},
+		{"user list trailing --db whitespace", []string{"user", "list", "--db", "  \t "}},
+		{"device list leading --db empty", []string{"--db", "", "device", "list", "alice"}},
+		{"device list after device --db empty", []string{"device", "--db", "", "list", "alice"}},
+		{"device list trailing --db empty", []string{"device", "list", "alice", "--db", ""}},
+		{"device list trailing --db= empty", []string{"device", "list", "alice", "--db="}},
+		{"healthcheck leading --db empty", []string{"--db", "", "healthcheck"}},
+		{"healthcheck trailing --db empty", []string{"healthcheck", "--db", ""}},
+		{"healthcheck trailing --db= empty", []string{"healthcheck", "--db="}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, _, errOut := run(t, tc.args...)
+			if code != 2 || !strings.Contains(errOut, "--db path cannot be empty") {
+				t.Fatalf("%s (%v): code=%d want 2 (err=%q)", tc.name, tc.args, code, errOut)
+			}
+		})
+	}
+}
+
 func TestCLIInvalidEnvConfig(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "envcfg.db")
 	t.Setenv("SYNCCIT_DB", dbPath)
 
-	commands := [][]string{
-		{"serve", "--addr", "127.0.0.1:0"},
-		{"healthcheck", "--addr", "127.0.0.1:8080"},
-		{"user", "list"},
-		{"device", "list", "alice"},
-	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer srv.Close()
+	healthAddr := srv.Listener.Addr().String()
 
 	t.Run("invalid SYNCCIT_ALLOW_REGISTRATION", func(t *testing.T) {
 		t.Setenv("SYNCCIT_ALLOW_REGISTRATION", "definitely-not-a-bool")
-		for _, args := range commands {
-			code, _, errOut := run(t, args...)
-			if code != 2 || !strings.Contains(errOut, "SYNCCIT_ALLOW_REGISTRATION") {
-				t.Fatalf("args=%v: code=%d want 2 (err=%q)", args, code, errOut)
-			}
+
+		// serve must fail fast with exit code 2.
+		code, _, errOut := run(t, "serve", "--addr", "127.0.0.1:0")
+		if code != 2 || !strings.Contains(errOut, "SYNCCIT_ALLOW_REGISTRATION") {
+			t.Fatalf("serve: code=%d want 2 (err=%q)", code, errOut)
+		}
+
+		// Non-serve commands must not be blocked by unrelated serve-only env vars.
+		code, _, errOut = run(t, "user", "list")
+		if code != 0 {
+			t.Fatalf("user list with invalid SYNCCIT_ALLOW_REGISTRATION: code=%d want 0 (err=%q)", code, errOut)
+		}
+		code, _, errOut = run(t, "healthcheck", "--addr", healthAddr)
+		if code != 0 {
+			t.Fatalf("healthcheck with invalid SYNCCIT_ALLOW_REGISTRATION: code=%d want 0 (err=%q)", code, errOut)
 		}
 	})
 
 	t.Run("invalid SYNCCIT_TRUSTED_PROXIES", func(t *testing.T) {
 		t.Setenv("SYNCCIT_TRUSTED_PROXIES", "not-an-ip")
-		for _, args := range commands {
-			code, _, errOut := run(t, args...)
-			if code != 2 || !strings.Contains(errOut, "SYNCCIT_TRUSTED_PROXIES") {
-				t.Fatalf("args=%v: code=%d want 2 (err=%q)", args, code, errOut)
-			}
+
+		// serve must fail fast with exit code 2.
+		code, _, errOut := run(t, "serve", "--addr", "127.0.0.1:0")
+		if code != 2 || !strings.Contains(errOut, "SYNCCIT_TRUSTED_PROXIES") {
+			t.Fatalf("serve: code=%d want 2 (err=%q)", code, errOut)
+		}
+
+		// Non-serve commands must not be blocked by unrelated serve-only env vars.
+		code, _, errOut = run(t, "user", "list")
+		if code != 0 {
+			t.Fatalf("user list with invalid SYNCCIT_TRUSTED_PROXIES: code=%d want 0 (err=%q)", code, errOut)
+		}
+		code, _, errOut = run(t, "healthcheck", "--addr", healthAddr)
+		if code != 0 {
+			t.Fatalf("healthcheck with invalid SYNCCIT_TRUSTED_PROXIES: code=%d want 0 (err=%q)", code, errOut)
 		}
 	})
 }
@@ -616,6 +676,35 @@ func TestCLIServeTrustedProxiesFlag(t *testing.T) {
 	code, _, errOut = run(t, "serve", "--db", badDB, "--trusted-proxies", "")
 	if code != 1 || !strings.Contains(errOut, "open database:") {
 		t.Fatalf("empty --trusted-proxies override: code=%d err=%q", code, errOut)
+	}
+
+	// Startup banner includes trusted-proxies count when configured.
+	dbPath := filepath.Join(t.TempDir(), "proxies.db")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var outBuf bytes.Buffer
+	errBuf := &notifyBuffer{
+		substr: "synccit listening on ",
+		ready:  make(chan struct{}),
+	}
+	done := make(chan int, 1)
+	go func() {
+		done <- runServeWithContext(ctx, nil, []string{"--addr", "127.0.0.1:0", "--db", dbPath, "--trusted-proxies", "127.0.0.1,10.0.0.0/8"}, &outBuf, errBuf)
+	}()
+	select {
+	case <-errBuf.ready:
+	case code := <-done:
+		t.Fatalf("server exited before listening: code=%d err=%q", code, errBuf.String())
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatalf("timed out waiting for server to start: err=%q", errBuf.String())
+	}
+	cancel()
+	if code := <-done; code != 0 {
+		t.Fatalf("serve shutdown exit code=%d want 0 (err=%q)", code, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "trusted-proxies 2") {
+		t.Fatalf("expected trusted-proxies count in banner, got: %q", errBuf.String())
 	}
 }
 
@@ -652,11 +741,18 @@ func TestHealthcheckURL(t *testing.T) {
 		wantErr bool
 	}{
 		{":8080", "http://127.0.0.1:8080/healthz", false},
+		{"  :8080", "http://127.0.0.1:8080/healthz", false},
+		{"  127.0.0.1:8080  ", "http://127.0.0.1:8080/healthz", false},
 		{"0.0.0.0:9090", "http://127.0.0.1:9090/healthz", false},
 		{"[::]:8080", "http://[::1]:8080/healthz", false},
 		{"127.0.0.1:8080", "http://127.0.0.1:8080/healthz", false},
 		{"invalid", "", true},
 		{"127.0.0.1:", "", true},
+		{":abc", "", true},
+		{"127.0.0.1:99999", "", true},
+		{"127.0.0.1:0", "", true},
+		{"127.0.0.1:-1", "", true},
+		{"127.0.0.1:+8080", "", true},
 	}
 	for _, tc := range cases {
 		got, err := healthcheckURL(tc.addr)
@@ -677,11 +773,13 @@ func TestHealthcheckURL(t *testing.T) {
 }
 
 func TestCLIHealthcheck(t *testing.T) {
-	t.Run("200 OK", func(t *testing.T) {
+	t.Run("200 OK with status ok", func(t *testing.T) {
 		var gotPath string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			gotPath = r.URL.Path
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
 		}))
 		defer srv.Close()
 
@@ -697,7 +795,9 @@ func TestCLIHealthcheck(t *testing.T) {
 
 	t.Run("200 OK via SYNCCIT_ADDR", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
 		}))
 		defer srv.Close()
 
@@ -705,6 +805,44 @@ func TestCLIHealthcheck(t *testing.T) {
 		code, _, errOut := run(t, "healthcheck")
 		if code != 0 {
 			t.Fatalf("healthcheck via env: code=%d want 0 (err=%q)", code, errOut)
+		}
+	})
+
+	t.Run("200 OK with non-synccit body fails", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("hello from other service"))
+		}))
+		defer srv.Close()
+
+		addr := srv.Listener.Addr().String()
+		code, _, errOut := run(t, "healthcheck", "--addr", addr)
+		if code != 1 || !strings.Contains(errOut, "healthcheck:") {
+			t.Fatalf("healthcheck non-synccit 200: code=%d want 1 (err=%q)", code, errOut)
+		}
+	})
+
+	t.Run("200 OK with wrong JSON status fails", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"degraded"}`))
+		}))
+		defer srv.Close()
+
+		addr := srv.Listener.Addr().String()
+		code, _, errOut := run(t, "healthcheck", "--addr", addr)
+		if code != 1 || !strings.Contains(errOut, "healthcheck:") {
+			t.Fatalf("healthcheck wrong status 200: code=%d want 1 (err=%q)", code, errOut)
+		}
+	})
+
+	t.Run("invalid port exits 2", func(t *testing.T) {
+		for _, badAddr := range []string{":abc", "127.0.0.1:99999", "127.0.0.1:0"} {
+			code, _, errOut := run(t, "healthcheck", "--addr", badAddr)
+			if code != 2 || !strings.Contains(errOut, "healthcheck:") {
+				t.Fatalf("healthcheck --addr %q: code=%d want 2 (err=%q)", badAddr, code, errOut)
+			}
 		}
 	})
 
@@ -735,4 +873,3 @@ func TestCLIHealthcheck(t *testing.T) {
 		}
 	})
 }
-

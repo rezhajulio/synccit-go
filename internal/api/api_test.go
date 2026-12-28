@@ -2197,6 +2197,9 @@ func TestHealthz(t *testing.T) {
 		if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
 			t.Fatalf("GET /healthz Content-Type = %q, want application/json", ct)
 		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("GET /healthz Cache-Control = %q, want no-store", cc)
+		}
 		if body := rec.Body.String(); body != `{"status":"ok"}` {
 			t.Fatalf("GET /healthz body = %q, want %q", body, `{"status":"ok"}`)
 		}
@@ -2209,6 +2212,9 @@ func TestHealthz(t *testing.T) {
 		}
 		if ct := headRec.Header().Get("Content-Type"); ct != "application/json" {
 			t.Fatalf("HEAD /healthz Content-Type = %q, want application/json", ct)
+		}
+		if cc := headRec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("HEAD /healthz Cache-Control = %q, want no-store", cc)
 		}
 		if headRec.Body.Len() != 0 {
 			t.Fatalf("HEAD /healthz body = %q, want empty", headRec.Body.String())
@@ -2230,6 +2236,9 @@ func TestHealthz(t *testing.T) {
 		if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
 			t.Fatalf("GET /healthz error Content-Type = %q, want application/json", ct)
 		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("GET /healthz error Cache-Control = %q, want no-store", cc)
+		}
 		if body := rec.Body.String(); body != `{"status":"error"}` {
 			t.Fatalf("GET /healthz error body = %q, want %q", body, `{"status":"error"}`)
 		}
@@ -2244,6 +2253,9 @@ func TestHealthz(t *testing.T) {
 		h.ServeHTTP(headRec, headReq)
 		if headRec.Code != http.StatusServiceUnavailable {
 			t.Fatalf("HEAD /healthz error status = %d, want 503", headRec.Code)
+		}
+		if cc := headRec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("HEAD /healthz error Cache-Control = %q, want no-store", cc)
 		}
 		if headRec.Body.Len() != 0 {
 			t.Fatalf("HEAD /healthz error body = %q, want empty", headRec.Body.String())
@@ -2326,6 +2338,7 @@ func TestTrustedProxiesClientIPAndRateLimitIsolation(t *testing.T) {
 		proxies := []netip.Prefix{
 			netip.MustParsePrefix("127.0.0.1/32"),
 			netip.MustParsePrefix("10.0.0.0/8"),
+			netip.MustParsePrefix("fe80::/10"),
 		}
 		srv := NewServer(&mockStore{}, false, WithTrustedProxies(proxies))
 		// Mutate caller slice after construction to confirm defensive cloning.
@@ -2356,10 +2369,22 @@ func TestTrustedProxiesClientIPAndRateLimitIsolation(t *testing.T) {
 				want:       "203.0.113.9",
 			},
 			{
-				name:       "all_trusted_xff_returns_leftmost_trusted",
+				name:       "trailing_comma_xff",
+				remoteAddr: "127.0.0.1:1234",
+				headers:    http.Header{"X-Forwarded-For": {"203.0.113.5, "}},
+				want:       "203.0.113.5",
+			},
+			{
+				name:       "leading_repeated_and_trailing_commas_xff",
+				remoteAddr: "127.0.0.1:1234",
+				headers:    http.Header{"X-Forwarded-For": {", 203.0.113.5, , 10.0.0.2,"}},
+				want:       "203.0.113.5",
+			},
+			{
+				name:       "all_trusted_xff_returns_peer",
 				remoteAddr: "127.0.0.1:1234",
 				headers:    http.Header{"X-Forwarded-For": {"10.0.0.1, 10.0.0.2"}},
-				want:       "10.0.0.1",
+				want:       "127.0.0.1",
 			},
 			{
 				name:       "malformed_rightmost_hop_falls_back_to_peer",
@@ -2386,10 +2411,49 @@ func TestTrustedProxiesClientIPAndRateLimitIsolation(t *testing.T) {
 				want: "203.0.113.89",
 			},
 			{
+				name:       "x_real_ip_fallback_when_xff_only_commas",
+				remoteAddr: "127.0.0.1:1234",
+				headers: http.Header{
+					"X-Forwarded-For": {" , , "},
+					"X-Real-Ip":       {"203.0.113.90"},
+				},
+				want: "203.0.113.90",
+			},
+			{
 				name:       "ipv4_mapped_ipv6_peer_matches_ipv4_trusted_proxy",
 				remoteAddr: "[::ffff:127.0.0.1]:1234",
 				headers:    http.Header{"X-Forwarded-For": {"203.0.113.42"}},
 				want:       "203.0.113.42",
+			},
+			{
+				name:       "zoned_ipv6_peer_matches_trusted_prefix_with_zoned_xff",
+				remoteAddr: "[fe80::1%eth0]:1234",
+				headers:    http.Header{"X-Forwarded-For": {"2001:db8::1%eth0"}},
+				want:       "2001:db8::1",
+			},
+			{
+				name:       "zoned_ipv6_peer_skips_zoned_trusted_hop_in_xff",
+				remoteAddr: "[fe80::1%eth0]:1234",
+				headers:    http.Header{"X-Forwarded-For": {"2001:db8::1%eth0, fe80::2%eth0"}},
+				want:       "2001:db8::1",
+			},
+			{
+				name:       "zoned_ipv6_peer_all_trusted_zoned_xff_returns_peer_without_zone",
+				remoteAddr: "[fe80::1%eth0]:1234",
+				headers:    http.Header{"X-Forwarded-For": {"fe80::2%eth0"}},
+				want:       "fe80::1",
+			},
+			{
+				name:       "zoned_ipv6_x_real_ip_normalized_without_zone",
+				remoteAddr: "[fe80::1%eth0]:1234",
+				headers:    http.Header{"X-Real-Ip": {"2001:db8::9%eth0"}},
+				want:       "2001:db8::9",
+			},
+			{
+				name:       "untrusted_zoned_ipv6_peer_normalized_without_zone",
+				remoteAddr: "[2001:db8::5%eth0]:1234",
+				headers:    http.Header{"X-Forwarded-For": {"203.0.113.5"}},
+				want:       "2001:db8::5",
 			},
 			{
 				name:       "untrusted_peer_even_if_xff_present",
@@ -2414,15 +2478,31 @@ func TestTrustedProxiesClientIPAndRateLimitIsolation(t *testing.T) {
 			})
 		}
 
-		// Verify IPv4-mapped IPv6 trusted proxy prefix is normalized on option setup.
+		// Verify WithTrustedProxies normalizes IPv4-mapped IPv6 prefixes >= /96,
+		// strips zones, and skips invalid or < /96 IPv4-mapped IPv6 prefixes.
 		mappedSrv := NewServer(&mockStore{}, false, WithTrustedProxies([]netip.Prefix{
+			{},
+			netip.MustParsePrefix("::ffff:10.0.0.1/64"),
 			netip.MustParsePrefix("::ffff:127.0.0.1/128"),
+			netip.PrefixFrom(netip.MustParseAddr("fe80::1%eth0"), 10),
 		}))
 		req := httptest.NewRequest(http.MethodPost, "/api.php", nil)
 		req.RemoteAddr = "127.0.0.1:9999"
 		req.Header.Set("X-Forwarded-For", "203.0.113.55")
 		if got := mappedSrv.clientIP(req); got != "203.0.113.55" {
 			t.Fatalf("mapped trusted prefix clientIP() = %q, want 203.0.113.55", got)
+		}
+		reqShort := httptest.NewRequest(http.MethodPost, "/api.php", nil)
+		reqShort.RemoteAddr = "10.0.0.1:9999"
+		reqShort.Header.Set("X-Forwarded-For", "203.0.113.56")
+		if got := mappedSrv.clientIP(reqShort); got != "10.0.0.1" {
+			t.Fatalf("<96 mapped prefix should be skipped; clientIP() = %q, want 10.0.0.1", got)
+		}
+		reqZoned := httptest.NewRequest(http.MethodPost, "/api.php", nil)
+		reqZoned.RemoteAddr = "[fe80::5%eth0]:9999"
+		reqZoned.Header.Set("X-Forwarded-For", "2001:db8::2%eth0")
+		if got := mappedSrv.clientIP(reqZoned); got != "2001:db8::2" {
+			t.Fatalf("zoned trusted prefix clientIP() = %q, want 2001:db8::2", got)
 		}
 	})
 

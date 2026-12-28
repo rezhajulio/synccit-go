@@ -1052,7 +1052,7 @@ func TestUpgradeLegacyDBOrphansFaqAndIndexes(t *testing.T) {
 		// Orphaned rows cleaned; valid rows preserved.
 		for _, tbl := range []string{"authcodes", "links", "logincodes"} {
 			var orphans, valid int
-			if err := st.readDB.QueryRow(`SELECT COUNT(*) FROM `+tbl+` WHERE userid = 9999`).Scan(&orphans); err != nil {
+			if err := st.readDB.QueryRow(`SELECT COUNT(*) FROM ` + tbl + ` WHERE userid = 9999`).Scan(&orphans); err != nil {
 				t.Fatal(err)
 			}
 			if orphans != 0 {
@@ -1602,4 +1602,64 @@ func TestPing(t *testing.T) {
 	if err := st.Ping(ctx); err == nil {
 		t.Fatal("Ping on closed store succeeded, want error")
 	}
+
+	t.Run("write_pool_closed", func(t *testing.T) {
+		st, err := Open(filepath.Join(t.TempDir(), "ping-write-closed.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.readDB.Close()
+
+		if st.writeDB == st.readDB {
+			t.Fatal("expected separate readDB and writeDB for file-backed store")
+		}
+		if err := st.writeDB.Close(); err != nil {
+			t.Fatalf("close writeDB: %v", err)
+		}
+		// readDB is still open and readable, but Ping must fail because writeDB is closed.
+		var n int
+		if err := st.readDB.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema`).Scan(&n); err != nil {
+			t.Fatalf("expected readDB to remain usable while writeDB is closed: %v", err)
+		}
+		if err := st.Ping(ctx); err == nil {
+			t.Fatal("Ping with closed writeDB succeeded, want error")
+		}
+	})
+
+	t.Run("corrupted_db", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "ping-corrupt.db")
+		st, err := Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Ping(ctx); err != nil {
+			st.Close()
+			t.Fatalf("Ping before corruption failed: %v", err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close before corruption failed: %v", err)
+		}
+
+		// Overwrite the database file with non-SQLite garbage bytes.
+		garbage := []byte(strings.Repeat("not-a-valid-sqlite-database-page", 256))
+		if err := os.WriteFile(dbPath, garbage, 0o600); err != nil {
+			t.Fatalf("corrupt db file: %v", err)
+		}
+
+		rawRead, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rawRead.Close()
+		rawWrite, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rawWrite.Close()
+
+		corruptStore := &Store{readDB: rawRead, writeDB: rawWrite}
+		if err := corruptStore.Ping(ctx); err == nil {
+			t.Fatal("Ping on corrupted db file succeeded, want error")
+		}
+	})
 }

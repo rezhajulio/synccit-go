@@ -238,10 +238,18 @@ func (s *Store) Close() error {
 	return errors.Join(readErr, writeErr)
 }
 
-// Ping verifies that the database connection is alive and ready to serve queries.
+// Ping verifies that the database read and write pools are alive and can read the schema.
 func (s *Store) Ping(ctx context.Context) error {
-	var one int
-	return s.readDB.QueryRowContext(ctx, "SELECT 1").Scan(&one)
+	var n int
+	if err := s.readDB.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema`).Scan(&n); err != nil {
+		return err
+	}
+	if s.writeDB != s.readDB {
+		if err := s.writeDB.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema`).Scan(&n); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ErrNotFound is returned by lookups with no matching row.

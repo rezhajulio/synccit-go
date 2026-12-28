@@ -157,19 +157,10 @@ func TestParseTrustedProxies(t *testing.T) {
 			},
 		},
 		{
-			name: "unmasked_cidr_normalized",
-			raw:  "10.1.2.3/8,fd00::1/8",
-			want: []netip.Prefix{
-				mustPrefix("10.0.0.0/8"),
-				mustPrefix("fd00::/8"),
-			},
-		},
-		{
 			name: "ipv4_mapped_ipv6",
-			raw:  "::ffff:127.0.0.1, ::ffff:10.0.0.0/104, ::ffff:10.20.30.40/104",
+			raw:  "::ffff:127.0.0.1, ::ffff:10.0.0.0/104",
 			want: []netip.Prefix{
 				mustPrefix("127.0.0.1/32"),
-				mustPrefix("10.0.0.0/8"),
 				mustPrefix("10.0.0.0/8"),
 			},
 		},
@@ -203,13 +194,20 @@ func TestParseTrustedProxies(t *testing.T) {
 	}
 
 	invalidCases := []struct {
-		name string
-		raw  string
+		name        string
+		raw         string
+		wantSubstrs []string
 	}{
-		{"not_an_ip", "not-an-ip"},
-		{"invalid_cidr_bits", "10.0.0.1/99"},
-		{"valid_then_invalid", "127.0.0.1, not-an-ip"},
-		{"invalid_ipv6_cidr_bits", "fd00::/129"},
+		{"not_an_ip", "not-an-ip", nil},
+		{"invalid_cidr_bits", "10.0.0.1/99", nil},
+		{"valid_then_invalid", "127.0.0.1, not-an-ip", nil},
+		{"invalid_ipv6_cidr_bits", "fd00::/129", nil},
+		{"ipv6_zone_id_addr", "fe80::1%eth0", []string{"IPv6 zone IDs are not supported"}},
+		{"ipv6_zone_id_cidr", "fe80::1%eth0/64", []string{"IPv6 zone IDs are not supported"}},
+		{"ipv4_cidr_host_bits_set", "10.0.0.1/8", []string{"host bits set", "10.0.0.0/8"}},
+		{"ipv6_cidr_host_bits_set", "2001:db8::1/32", []string{"host bits set", "2001:db8::/32"}},
+		{"ipv4_mapped_ipv6_cidr_host_bits_set", "::ffff:10.20.30.40/104", []string{"host bits set", "::ffff:10.0.0.0/104"}},
+		{"ipv4_mapped_ipv6_prefix_too_short", "::ffff:10.0.0.0/95", []string{"IPv4-mapped IPv6 prefix length must be >= 96"}},
 	}
 
 	for _, tc := range invalidCases {
@@ -220,6 +218,11 @@ func TestParseTrustedProxies(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), "invalid trusted proxy") {
 				t.Errorf("error = %q, want prefix 'invalid trusted proxy'", err.Error())
+			}
+			for _, sub := range tc.wantSubstrs {
+				if !strings.Contains(err.Error(), sub) {
+					t.Errorf("error = %q, want substring %q", err.Error(), sub)
+				}
 			}
 		})
 	}
