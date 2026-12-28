@@ -237,7 +237,7 @@ func checkForeignKeys(db *sql.DB) error {
 	return nil
 }
 
-func applyV1SchemaTx(db *sql.DB, rebuilds []tableRebuildSpec, dropUserIdx, dropAuthIdx, dedupeAuthCodes bool) error {
+func applyV1SchemaTx(db *sql.DB, rebuilds []tableRebuildSpec, dropUserIdx, dropAuthIdx, dedupeAuthCodes, dropEmptyFAQ bool) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return err
@@ -255,7 +255,7 @@ func applyV1SchemaTx(db *sql.DB, rebuilds []tableRebuildSpec, dropUserIdx, dropA
 		}
 	}
 	if dedupeAuthCodes {
-		if _, err := tx.Exec(`DELETE FROM authcodes WHERE id NOT IN (SELECT MIN(id) FROM authcodes GROUP BY userid, authhash)`); err != nil {
+		if _, err := tx.Exec(`DELETE FROM authcodes WHERE id NOT IN (SELECT MIN(id) FROM authcodes GROUP BY userid, COALESCE(authhash, ''))`); err != nil {
 			return fmt.Errorf("dedupe authcodes: %w", err)
 		}
 	}
@@ -284,18 +284,20 @@ func applyV1SchemaTx(db *sql.DB, rebuilds []tableRebuildSpec, dropUserIdx, dropA
 		}
 	}
 
-	var faqExists int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'faq'`).Scan(&faqExists); err != nil {
-		return fmt.Errorf("check faq table: %w", err)
-	}
-	if faqExists > 0 {
-		var faqCount int
-		if err := tx.QueryRow(`SELECT COUNT(*) FROM faq`).Scan(&faqCount); err != nil {
-			return fmt.Errorf("count faq rows: %w", err)
+	if dropEmptyFAQ {
+		var faqExists int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'faq'`).Scan(&faqExists); err != nil {
+			return fmt.Errorf("check faq table: %w", err)
 		}
-		if faqCount == 0 {
-			if _, err := tx.Exec(`DROP TABLE faq`); err != nil {
-				return fmt.Errorf("drop empty faq table: %w", err)
+		if faqExists > 0 {
+			var faqCount int
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM faq`).Scan(&faqCount); err != nil {
+				return fmt.Errorf("count faq rows: %w", err)
+			}
+			if faqCount == 0 {
+				if _, err := tx.Exec(`DROP TABLE faq`); err != nil {
+					return fmt.Errorf("drop empty faq table: %w", err)
+				}
 			}
 		}
 	}
@@ -355,7 +357,7 @@ func migrateV0ToV1(db *sql.DB) error {
 			}
 		}()
 
-		if err := applyV1SchemaTx(db, rebuilds, dropUserIdx, dropAuthIdx, dedupeAuthCodes); err != nil {
+		if err := applyV1SchemaTx(db, rebuilds, dropUserIdx, dropAuthIdx, dedupeAuthCodes, true); err != nil {
 			return err
 		}
 
@@ -364,7 +366,7 @@ func migrateV0ToV1(db *sql.DB) error {
 		}
 		fkRestored = true
 	} else {
-		if err := applyV1SchemaTx(db, nil, dropUserIdx, dropAuthIdx, dedupeAuthCodes); err != nil {
+		if err := applyV1SchemaTx(db, nil, dropUserIdx, dropAuthIdx, dedupeAuthCodes, true); err != nil {
 			return err
 		}
 	}
@@ -408,7 +410,7 @@ func ensureV1Indexes(db *sql.DB) error {
 			return err
 		}
 	}
-	return applyV1SchemaTx(db, nil, userExists && !userValid, authExists && !authValid, !authValid)
+	return applyV1SchemaTx(db, nil, userExists && !userValid, authExists && !authValid, !authValid, false)
 }
 
 // runMigrations brings the database schema up to currentSchemaVersion.

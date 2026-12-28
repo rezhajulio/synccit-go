@@ -1515,8 +1515,10 @@ func TestV1ReopenSelfHealsDroppedIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Simulate manual tampering on an already-v1 DB: drop critical indexes.
+	// Simulate manual tampering on an already-v1 DB: drop critical indexes,
+	// and also verify an empty faq table present on v1 is NOT dropped by self-heal.
 	for _, stmt := range []string{
+		`CREATE TABLE faq (id INTEGER PRIMARY KEY AUTOINCREMENT, question TEXT NOT NULL, answer TEXT NOT NULL)`,
 		`DROP INDEX idx_user_username_nocase`,
 		`DROP INDEX idx_authcodes_userid_authhash`,
 		`DROP INDEX idx_links_userid`,
@@ -1532,6 +1534,14 @@ func TestV1ReopenSelfHealsDroppedIndexes(t *testing.T) {
 		t.Fatalf("reopen v1 DB with dropped indexes failed: %v", err)
 	}
 	defer st2.Close()
+
+	var faqExists int
+	if err := st2.readDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'faq'`).Scan(&faqExists); err != nil {
+		t.Fatal(err)
+	}
+	if faqExists != 1 {
+		t.Fatalf("v1 index self-heal unexpectedly dropped faq table")
+	}
 
 	if _, err := st2.CreateUser(ctx, "ADMIN", "hash2", "", 101, "test", ""); !IsUniqueViolation(err) {
 		t.Fatalf("expected NOCASE uniqueness restored on v1 reopen, err=%v", err)
