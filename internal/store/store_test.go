@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func openTestStore(t *testing.T) *Store {
@@ -1660,6 +1661,29 @@ func TestPing(t *testing.T) {
 		corruptStore := &Store{readDB: rawRead, writeDB: rawWrite}
 		if err := corruptStore.Ping(ctx); err == nil {
 			t.Fatal("Ping on corrupted db file succeeded, want error")
+		}
+	})
+
+	t.Run("write_pool_busy", func(t *testing.T) {
+		st, err := Open(filepath.Join(t.TempDir(), "ping-write-busy.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		// Hold the single writeDB connection in an open transaction.
+		tx, err := st.writeDB.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("begin write tx: %v", err)
+		}
+		defer tx.Rollback()
+
+		start := time.Now()
+		if err := st.Ping(ctx); err != nil {
+			t.Fatalf("Ping while writeDB is busy failed: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+			t.Fatalf("Ping blocked for %v while writeDB was busy, want bounded ~500ms", elapsed)
 		}
 	})
 }

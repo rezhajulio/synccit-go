@@ -62,9 +62,11 @@ Environment variables; CLI flags override them.
 - `SYNCCIT_ALLOW_REGISTRATION` accepts `strconv.ParseBool` values
   (`true`/`false`/`1`/`0`, case-insensitive); invalid values abort `serve`
   startup.
-- When `SYNCCIT_TRUSTED_PROXIES` is configured, the reverse proxy must set or
-  append `X-Forwarded-For` (if your proxy only sets `X-Real-IP`, strip
-  client-supplied `X-Forwarded-For` so clients cannot spoof it).
+- When `SYNCCIT_TRUSTED_PROXIES` is configured, entries must be single IPs or
+  canonical CIDRs with no host bits set (e.g. `10.0.0.0/8`, not `10.1.2.3/8`),
+  and the reverse proxy must set or append `X-Forwarded-For` (if your proxy
+  only sets `X-Real-IP`, strip client-supplied `X-Forwarded-For` so clients
+  cannot spoof it).
 - Inside Docker, change the listen port via `SYNCCIT_ADDR` (not `serve --addr`)
   so the built-in `HEALTHCHECK` probes the same port.
 
