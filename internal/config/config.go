@@ -3,19 +3,65 @@
 
 package config
 
-import "os"
+import (
+	"fmt"
+	"net/netip"
+	"os"
+	"strconv"
+	"strings"
+)
 
 // Config holds runtime configuration for the synccit server and CLI.
 type Config struct {
 	DBPath            string
 	Addr              string
 	AllowRegistration bool
+	TrustedProxies    []netip.Prefix
+}
+
+// ParseTrustedProxies parses a comma-separated list of IP addresses or CIDR
+// prefixes into normalized netip.Prefix values. Empty or whitespace-only input
+// returns nil, nil.
+func ParseTrustedProxies(raw string) ([]netip.Prefix, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+
+	var prefixes []netip.Prefix
+	for _, token := range strings.Split(raw, ",") {
+		part := strings.TrimSpace(token)
+		if part == "" {
+			continue
+		}
+
+		if p, err := netip.ParsePrefix(part); err == nil {
+			if p.Addr().Is4In6() && p.Bits() >= 96 {
+				p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+			}
+			prefixes = append(prefixes, p.Masked())
+			continue
+		}
+
+		if addr, err := netip.ParseAddr(part); err == nil {
+			addr = addr.Unmap()
+			if addr.Is4() {
+				prefixes = append(prefixes, netip.PrefixFrom(addr, 32))
+			} else {
+				prefixes = append(prefixes, netip.PrefixFrom(addr, 128))
+			}
+			continue
+		}
+
+		return nil, fmt.Errorf("invalid trusted proxy %q: must be an IP address or CIDR", part)
+	}
+
+	return prefixes, nil
 }
 
 // FromEnv builds a Config from SYNCCIT_* environment variables, falling back
 // to the defaults from the project brief: DB "./synccit.db", address ":8080",
-// registration disabled.
-func FromEnv() Config {
+// registration disabled, and no trusted proxies.
+func FromEnv() (Config, error) {
 	cfg := Config{
 		DBPath: "./synccit.db",
 		Addr:   ":8080",
@@ -26,9 +72,19 @@ func FromEnv() Config {
 	if v := os.Getenv("SYNCCIT_ADDR"); v != "" {
 		cfg.Addr = v
 	}
-	switch os.Getenv("SYNCCIT_ALLOW_REGISTRATION") {
-	case "true", "1":
-		cfg.AllowRegistration = true
+	if v := os.Getenv("SYNCCIT_ALLOW_REGISTRATION"); strings.TrimSpace(v) != "" {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid SYNCCIT_ALLOW_REGISTRATION %q: %w", v, err)
+		}
+		cfg.AllowRegistration = b
 	}
-	return cfg
+	if v := os.Getenv("SYNCCIT_TRUSTED_PROXIES"); v != "" {
+		proxies, err := ParseTrustedProxies(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid SYNCCIT_TRUSTED_PROXIES: %w", err)
+		}
+		cfg.TrustedProxies = proxies
+	}
+	return cfg, nil
 }

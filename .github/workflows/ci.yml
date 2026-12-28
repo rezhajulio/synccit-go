@@ -17,6 +17,13 @@ jobs:
       - name: Test
         run: go test -count=1 ./...
       - name: Test (race)
-        run: go test -race -count=1 ./internal/api/... ./internal/auth/... ./internal/cli/...
+        run: go test -race -count=1 ./internal/...
       - name: Build (CGO disabled)
         run: CGO_ENABLED=0 go build ./...
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Docker image
+        run: docker build -t synccit-go:ci .

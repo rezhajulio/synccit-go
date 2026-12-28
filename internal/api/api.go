@@ -20,6 +20,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"runtime"
 	"strconv"
 	"strings"
@@ -43,6 +44,7 @@ const (
 
 // Store is the persistence contract required by Server.
 type Store interface {
+	Ping(ctx context.Context) error
 	GetUserByUsername(ctx context.Context, username string) (*store.User, error)
 	CreateUser(ctx context.Context, username, passwordHash, email string, created int64, createdBy, lastIP string) (int64, error)
 	UpdatePasswordHash(ctx context.Context, userID int64, hash string) error
@@ -99,6 +101,28 @@ func WithClock(fn func() time.Time) Option {
 	}
 }
 
+// WithTrustedProxies configures proxy IP prefixes from which X-Forwarded-For
+// and X-Real-IP headers are trusted when determining the client IP.
+func WithTrustedProxies(prefixes []netip.Prefix) Option {
+	return func(s *Server) {
+		if len(prefixes) == 0 {
+			s.trustedProxies = nil
+			return
+		}
+		normalized := make([]netip.Prefix, 0, len(prefixes))
+		for _, p := range prefixes {
+			if !p.IsValid() {
+				continue
+			}
+			if p.Addr().Is4In6() && p.Bits() >= 96 {
+				p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+			}
+			normalized = append(normalized, p.Masked())
+		}
+		s.trustedProxies = normalized
+	}
+}
+
 // Server is the synccit API server.
 type Server struct {
 	store             Store
@@ -107,6 +131,7 @@ type Server struct {
 	now               func() time.Time
 	pwSem             chan struct{}
 	authLimiter       *rateLimiter
+	trustedProxies    []netip.Prefix
 }
 
 // NewServer builds a Server over the given store.
@@ -154,6 +179,7 @@ func withCORS(next http.Handler) http.Handler {
 // aliases handled identically.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("POST /api.php", s.handleSync)
 	mux.HandleFunc("POST /api", s.handleSync)
 	mux.HandleFunc("POST /account.php", s.handleAccount)
@@ -161,6 +187,22 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/apps.php", s.handleApps)
 	mux.HandleFunc("POST /apps", s.handleApps)
 	return withCORS(mux)
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if err := s.store.Ping(r.Context()); err != nil {
+		s.logger.Error("health check failed", "op", "ping", "err", err)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write([]byte(`{"status":"error"}`))
+		}
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}
 }
 
 // ---- shared request representation ----
@@ -570,6 +612,64 @@ func remoteIP(r *http.Request) string {
 	return host
 }
 
+func (s *Server) isTrustedProxy(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	for _, p := range s.trustedProxies {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) clientIP(r *http.Request) string {
+	rawHost := remoteIP(r)
+	peerAddr, err := netip.ParseAddr(rawHost)
+	if err != nil {
+		return rawHost
+	}
+	peerAddr = peerAddr.Unmap()
+	if len(s.trustedProxies) == 0 || !s.isTrustedProxy(peerAddr) {
+		return peerAddr.String()
+	}
+
+	var tokens []string
+	for _, hv := range r.Header.Values("X-Forwarded-For") {
+		if strings.TrimSpace(hv) == "" {
+			continue
+		}
+		for _, part := range strings.Split(hv, ",") {
+			tokens = append(tokens, strings.TrimSpace(part))
+		}
+	}
+	if len(tokens) > 0 {
+		var lastValid netip.Addr
+		for i := len(tokens) - 1; i >= 0; i-- {
+			addr, err := netip.ParseAddr(tokens[i])
+			if err != nil {
+				return peerAddr.String()
+			}
+			addr = addr.Unmap()
+			if !s.isTrustedProxy(addr) {
+				return addr.String()
+			}
+			lastValid = addr
+		}
+		if lastValid.IsValid() {
+			return lastValid.String()
+		}
+		return peerAddr.String()
+	}
+
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		if addr, err := netip.ParseAddr(xri); err == nil {
+			return addr.Unmap().String()
+		}
+	}
+
+	return peerAddr.String()
+}
+
 func (s *Server) acquirePWSem(ctx context.Context) bool {
 	if s.pwSem == nil {
 		return true
@@ -594,7 +694,7 @@ func hashRateLimitUser(username string) string {
 }
 
 func (s *Server) authChecks(r *http.Request, username string) [2]rateCheck {
-	ip := remoteIP(r)
+	ip := s.clientIP(r)
 	return [2]rateCheck{
 		{key: "ipuser:" + ip + "\x00" + hashRateLimitUser(username), limit: defaultAuthIPUserLimit},
 		{key: "ip:" + ip, limit: defaultAuthIPLimit},
@@ -683,9 +783,10 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request, req *requ
 		writeError(w, f, msg)
 		return
 	}
+	ip := s.clientIP(r)
 	refundReg := func() {}
 	if s.authLimiter != nil {
-		regKey := "reg:" + remoteIP(r)
+		regKey := "reg:" + ip
 		var ok bool
 		var retryAfter time.Duration
 		refundReg, ok, retryAfter = s.authLimiter.reserve(rateCheck{key: regKey, limit: defaultRegIPLimit})
@@ -705,7 +806,7 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request, req *requ
 		writeError(w, f, "database error")
 		return
 	}
-	_, err = s.store.CreateUser(r.Context(), req.Username, hash, req.Email, s.nowUnix(), req.Dev, remoteIP(r))
+	_, err = s.store.CreateUser(r.Context(), req.Username, hash, req.Email, s.nowUnix(), req.Dev, ip)
 	if err != nil {
 		if store.IsUniqueViolation(err) {
 			writeError(w, f, "username already exists")

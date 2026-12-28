@@ -8,6 +8,8 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -468,3 +470,269 @@ func TestCLIRunServeWithContext(t *testing.T) {
 		}
 	})
 }
+
+func TestCLIGlobalDBFlag(t *testing.T) {
+	dir := t.TempDir()
+	envDB := filepath.Join(dir, "env.db")
+	overrideDB := filepath.Join(dir, "override.db")
+	// Point SYNCCIT_DB at a different path to prove --db overrides it.
+	t.Setenv("SYNCCIT_DB", envDB)
+
+	// Leading --db before `user add`.
+	code, out, errOut := run(t, "--db", overrideDB, "user", "add", "alice", "--password", "alice-pw")
+	if code != 0 || !strings.Contains(out, "user alice created") {
+		t.Fatalf("leading --db user add: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Trailing --db after `user list`.
+	code, out, errOut = run(t, "user", "list", "--db", overrideDB)
+	if code != 0 || !strings.Contains(out, "alice") {
+		t.Fatalf("trailing --db user list: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Verify envDB does NOT contain alice.
+	code, out, errOut = run(t, "user", "list")
+	if code != 0 || strings.Contains(out, "alice") {
+		t.Fatalf("env DB should not contain alice: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Leading --db= syntax before `user passwd`.
+	code, out, errOut = run(t, "--db="+overrideDB, "user", "passwd", "alice", "--password", "alice-pw-2")
+	if code != 0 || !strings.Contains(out, "password updated for alice") {
+		t.Fatalf("leading --db= user passwd: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Trailing --db after `device add` (with multi-token device name).
+	code, out, errOut = run(t, "device", "add", "alice", "my", "phone", "--db", overrideDB)
+	if code != 0 || !strings.Contains(out, "auth code for alice (my phone): ") {
+		t.Fatalf("trailing --db device add: code=%d out=%q err=%q", code, out, errOut)
+	}
+	authCode := strings.TrimSpace(out[strings.LastIndex(out, ": ")+2:])
+
+	// Leading --db before `device list`.
+	code, out, errOut = run(t, "--db", overrideDB, "device", "list", "alice")
+	if code != 0 || !strings.Contains(out, authCode) {
+		t.Fatalf("leading --db device list: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Trailing --db after `device list`.
+	code, out, errOut = run(t, "device", "list", "alice", "--db="+overrideDB)
+	if code != 0 || !strings.Contains(out, authCode) {
+		t.Fatalf("trailing --db= device list: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Trailing --db after `device revoke`.
+	code, out, errOut = run(t, "device", "revoke", "alice", authCode, "--db", overrideDB)
+	if code != 0 || !strings.Contains(out, "revoked") {
+		t.Fatalf("trailing --db device revoke: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Leading --db before `device add` and `device revoke`.
+	code, out, errOut = run(t, "--db", overrideDB, "device", "add", "alice", "tablet")
+	if code != 0 || !strings.Contains(out, "auth code for alice (tablet): ") {
+		t.Fatalf("leading --db device add: code=%d out=%q err=%q", code, out, errOut)
+	}
+	authCode2 := strings.TrimSpace(out[strings.LastIndex(out, ": ")+2:])
+	code, out, errOut = run(t, "--db", overrideDB, "device", "revoke", "alice", authCode2)
+	if code != 0 || !strings.Contains(out, "revoked") {
+		t.Fatalf("leading --db device revoke: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Trailing --db after `user delete`.
+	code, out, errOut = run(t, "user", "delete", "alice", "--db", overrideDB)
+	if code != 0 || !strings.Contains(out, "user alice deleted") {
+		t.Fatalf("trailing --db user delete: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Leading --db before `serve` routes to serve with --db intact.
+	badDB := filepath.Join(dir, "missing-dir", "synccit.db")
+	code, _, errOut = run(t, "--db", badDB, "serve", "--addr", "127.0.0.1:0")
+	if code != 1 || !strings.Contains(errOut, "open database:") {
+		t.Fatalf("leading --db serve: code=%d err=%q", code, errOut)
+	}
+
+	// Leading --db with no subcommand routes to serve.
+	code, _, errOut = run(t, "--db", badDB)
+	if code != 1 || !strings.Contains(errOut, "open database:") {
+		t.Fatalf("leading --db alone: code=%d err=%q", code, errOut)
+	}
+
+	// Trailing --db without a value returns exit code 2.
+	code, _, errOut = run(t, "--db")
+	if code != 2 || !strings.Contains(errOut, "--db") {
+		t.Fatalf("missing --db value: code=%d err=%q", code, errOut)
+	}
+}
+
+func TestCLIInvalidEnvConfig(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "envcfg.db")
+	t.Setenv("SYNCCIT_DB", dbPath)
+
+	commands := [][]string{
+		{"serve", "--addr", "127.0.0.1:0"},
+		{"healthcheck", "--addr", "127.0.0.1:8080"},
+		{"user", "list"},
+		{"device", "list", "alice"},
+	}
+
+	t.Run("invalid SYNCCIT_ALLOW_REGISTRATION", func(t *testing.T) {
+		t.Setenv("SYNCCIT_ALLOW_REGISTRATION", "definitely-not-a-bool")
+		for _, args := range commands {
+			code, _, errOut := run(t, args...)
+			if code != 2 || !strings.Contains(errOut, "SYNCCIT_ALLOW_REGISTRATION") {
+				t.Fatalf("args=%v: code=%d want 2 (err=%q)", args, code, errOut)
+			}
+		}
+	})
+
+	t.Run("invalid SYNCCIT_TRUSTED_PROXIES", func(t *testing.T) {
+		t.Setenv("SYNCCIT_TRUSTED_PROXIES", "not-an-ip")
+		for _, args := range commands {
+			code, _, errOut := run(t, args...)
+			if code != 2 || !strings.Contains(errOut, "SYNCCIT_TRUSTED_PROXIES") {
+				t.Fatalf("args=%v: code=%d want 2 (err=%q)", args, code, errOut)
+			}
+		}
+	})
+}
+
+func TestCLIServeTrustedProxiesFlag(t *testing.T) {
+	badDB := filepath.Join(t.TempDir(), "missing", "synccit.db")
+
+	// Invalid --trusted-proxies fails with exit code 2.
+	code, _, errOut := run(t, "serve", "--db", badDB, "--trusted-proxies", "not-a-cidr")
+	if code != 2 || !strings.Contains(errOut, "invalid --trusted-proxies") {
+		t.Fatalf("invalid --trusted-proxies: code=%d want 2 (err=%q)", code, errOut)
+	}
+
+	// Valid --trusted-proxies passes flag validation and proceeds to DB open (exit 1 on badDB).
+	code, _, errOut = run(t, "serve", "--db", badDB, "--trusted-proxies", "127.0.0.1,10.0.0.0/8")
+	if code != 1 || !strings.Contains(errOut, "open database:") {
+		t.Fatalf("valid --trusted-proxies: code=%d err=%q", code, errOut)
+	}
+
+	// Empty --trusted-proxies "" explicitly clears env var and proceeds cleanly.
+	t.Setenv("SYNCCIT_TRUSTED_PROXIES", "127.0.0.1")
+	code, _, errOut = run(t, "serve", "--db", badDB, "--trusted-proxies", "")
+	if code != 1 || !strings.Contains(errOut, "open database:") {
+		t.Fatalf("empty --trusted-proxies override: code=%d err=%q", code, errOut)
+	}
+}
+
+func TestCLIExtraPositionalArgsRejected(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "extra.db")
+	t.Setenv("SYNCCIT_DB", dbPath)
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"user add extra", []string{"user", "add", "alice", "extra"}},
+		{"user list extra", []string{"user", "list", "extra"}},
+		{"user passwd extra", []string{"user", "passwd", "alice", "extra"}},
+		{"user delete extra", []string{"user", "delete", "alice", "extra"}},
+		{"device list extra", []string{"device", "list", "alice", "extra"}},
+		{"device revoke extra", []string{"device", "revoke", "alice", "abc123", "extra"}},
+		{"healthcheck extra", []string{"healthcheck", "extra"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, _, errOut := run(t, tc.args...)
+			if code != 2 {
+				t.Fatalf("%s (%v): code=%d want 2 (err=%q)", tc.name, tc.args, code, errOut)
+			}
+		})
+	}
+}
+
+func TestHealthcheckURL(t *testing.T) {
+	cases := []struct {
+		addr    string
+		want    string
+		wantErr bool
+	}{
+		{":8080", "http://127.0.0.1:8080/healthz", false},
+		{"0.0.0.0:9090", "http://127.0.0.1:9090/healthz", false},
+		{"[::]:8080", "http://[::1]:8080/healthz", false},
+		{"127.0.0.1:8080", "http://127.0.0.1:8080/healthz", false},
+		{"invalid", "", true},
+		{"127.0.0.1:", "", true},
+	}
+	for _, tc := range cases {
+		got, err := healthcheckURL(tc.addr)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("healthcheckURL(%q) = %q, nil; want error", tc.addr, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("healthcheckURL(%q) error: %v", tc.addr, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("healthcheckURL(%q) = %q, want %q", tc.addr, got, tc.want)
+		}
+	}
+}
+
+func TestCLIHealthcheck(t *testing.T) {
+	t.Run("200 OK", func(t *testing.T) {
+		var gotPath string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		addr := srv.Listener.Addr().String()
+		code, _, errOut := run(t, "healthcheck", "--addr", addr)
+		if code != 0 {
+			t.Fatalf("healthcheck 200: code=%d want 0 (err=%q)", code, errOut)
+		}
+		if gotPath != "/healthz" {
+			t.Fatalf("healthcheck requested %q, want /healthz", gotPath)
+		}
+	})
+
+	t.Run("200 OK via SYNCCIT_ADDR", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		t.Setenv("SYNCCIT_ADDR", srv.Listener.Addr().String())
+		code, _, errOut := run(t, "healthcheck")
+		if code != 0 {
+			t.Fatalf("healthcheck via env: code=%d want 0 (err=%q)", code, errOut)
+		}
+	})
+
+	t.Run("503 Service Unavailable", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer srv.Close()
+
+		addr := srv.Listener.Addr().String()
+		code, _, errOut := run(t, "healthcheck", "--addr", addr)
+		if code != 1 || !strings.Contains(errOut, "503") {
+			t.Fatalf("healthcheck 503: code=%d want 1 (err=%q)", code, errOut)
+		}
+	})
+
+	t.Run("unreachable port", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := ln.Addr().String()
+		ln.Close()
+
+		code, _, errOut := run(t, "healthcheck", "--addr", addr)
+		if code != 1 || !strings.Contains(errOut, "healthcheck:") {
+			t.Fatalf("healthcheck unreachable: code=%d want 1 (err=%q)", code, errOut)
+		}
+	})
+}
+

@@ -48,29 +48,36 @@ that one file (WAL mode: stop the container or copy `synccit.db*` together).
 
 ## Configuration
 
-Environment variables; `serve` flags override them.
+Environment variables; CLI flags override them.
 
-| Variable                   | Flag                  | Default        | Meaning                                   |
-| -------------------------- | --------------------- | -------------- | ----------------------------------------- |
-| `SYNCCIT_DB`               | `--db`                | `./synccit.db` | SQLite database path                      |
-| `SYNCCIT_ADDR`             | `--addr`              | `:8080`        | Listen address                            |
-| `SYNCCIT_ALLOW_REGISTRATION` | `--allow-registration` | disabled    | `true`/`1` enables API `mode=create`      |
+| Variable                     | Flag                   | Default        | Meaning                                                                   |
+| ---------------------------- | ---------------------- | -------------- | ------------------------------------------------------------------------- |
+| `SYNCCIT_DB`                 | `--db`                 | `./synccit.db` | SQLite database path                                                      |
+| `SYNCCIT_ADDR`               | `--addr`               | `:8080`        | Listen address                                                            |
+| `SYNCCIT_ALLOW_REGISTRATION` | `--allow-registration` | disabled       | `true`/`1` enables API `mode=create`                                      |
+| `SYNCCIT_TRUSTED_PROXIES`    | `--trusted-proxies`    | none           | Comma-separated trusted proxy IPs/CIDRs for `X-Forwarded-For`/`X-Real-IP` |
 
-The CLI subcommands read `SYNCCIT_DB` for the database path.
+All CLI subcommands read `SYNCCIT_DB` for the database path and accept
+`--db <path>` (before or after the subcommand) to override it.
 
 ## CLI reference
 
 ```
-synccit serve [--db <path>] [--addr <addr>] [--allow-registration]
-synccit user add <username> [--email <email>] [--password <pw> | --password-stdin]
-synccit user list
-synccit user passwd <username> [--password <pw> | --password-stdin]
-synccit user delete <username>          # also deletes devices, links, logins
-synccit device add <username> "<device name>"
-synccit device list <username>
-synccit device revoke <username> <code>
+synccit serve [--db <path>] [--addr <addr>] [--allow-registration] [--trusted-proxies <cidrs>]
+synccit healthcheck [--addr <addr>]
+synccit [--db <path>] user add <username> [--email <email>] [--password <pw> | --password-stdin]
+synccit [--db <path>] user list
+synccit [--db <path>] user passwd <username> [--password <pw> | --password-stdin]
+synccit [--db <path>] user delete <username>          # also deletes devices, links, logins
+synccit [--db <path>] device add <username> "<device name>"
+synccit [--db <path>] device list <username>
+synccit [--db <path>] device revoke <username> <code>
 synccit help
 ```
+
+`synccit healthcheck [--addr <addr>]` probes `GET /healthz` on the configured
+listen address (defaulting to `SYNCCIT_ADDR` / `:8080`) and exits `0` on HTTP
+`200 OK`; it is used as the container `HEALTHCHECK` in the `Dockerfile`.
 
 Without `--password` or `--password-stdin`, `user add` / `user passwd` prompt
 (hidden input on a terminal, with confirmation); `--password-stdin` reads one
@@ -128,6 +135,11 @@ visited links). `create` is gated exactly like the sync API.
 
 JSON only. Optional `data` of `{"platform":"android"|"ios"|"pc"|"all"}`
 returns the supported-apps list from the `apps` table (`[]` when empty).
+
+### Health check — `GET /healthz`
+
+Checks SQLite database connectivity and returns HTTP `200 OK` when healthy
+(`503 Service Unavailable` otherwise). Used by `synccit healthcheck`.
 
 ## Passwords and legacy import
 

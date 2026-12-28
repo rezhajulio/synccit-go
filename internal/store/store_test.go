@@ -1578,3 +1578,28 @@ func TestPlainFileNamedModeMemoryUsesDualPoolsAndJournalLimit(t *testing.T) {
 	}
 }
 
+func TestPing(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "ping.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.Ping(ctx); err != nil {
+		t.Fatalf("Ping on open store failed: %v", err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := st.Ping(canceledCtx); err == nil {
+		t.Fatal("Ping on canceled context succeeded, want error")
+	}
+
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if err := st.Ping(ctx); err == nil {
+		t.Fatal("Ping on closed store succeeded, want error")
+	}
+}

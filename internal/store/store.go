@@ -238,6 +238,12 @@ func (s *Store) Close() error {
 	return errors.Join(readErr, writeErr)
 }
 
+// Ping verifies that the database connection is alive and ready to serve queries.
+func (s *Store) Ping(ctx context.Context) error {
+	var one int
+	return s.readDB.QueryRowContext(ctx, "SELECT 1").Scan(&one)
+}
+
 // ErrNotFound is returned by lookups with no matching row.
 var ErrNotFound = errors.New("not found")
 

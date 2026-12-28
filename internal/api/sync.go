@@ -26,7 +26,7 @@ func (s *Server) checkAuth(w http.ResponseWriter, r *http.Request, username, aut
 	if err == nil {
 		now := s.nowUnix()
 		if ac.LastUsed == 0 || now-ac.LastUsed >= activityTouchInterval {
-			if touchErr := s.store.TouchAuthCodeUsage(r.Context(), ac.ID, ac.UserID, now, remoteIP(r)); touchErr != nil {
+			if touchErr := s.store.TouchAuthCodeUsage(r.Context(), ac.ID, ac.UserID, now, s.clientIP(r)); touchErr != nil {
 				s.logger.Warn("touch auth code usage failed", "op", "TouchAuthCodeUsage", "err", touchErr)
 			}
 		}
@@ -65,7 +65,7 @@ func (s *Server) checkAuth(w http.ResponseWriter, r *http.Request, username, aut
 	if matched {
 		now := s.nowUnix()
 		if u.LastActivity == 0 || now-u.LastActivity >= activityTouchInterval {
-			if touchErr := s.store.TouchUserActivity(r.Context(), u.ID, now, remoteIP(r)); touchErr != nil {
+			if touchErr := s.store.TouchUserActivity(r.Context(), u.ID, now, s.clientIP(r)); touchErr != nil {
 				s.logger.Warn("touch user activity failed", "op", "TouchUserActivity", "err", touchErr)
 			}
 		}

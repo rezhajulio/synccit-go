@@ -34,21 +34,27 @@ import (
 const usageText = `synccit-go — Go + SQLite port of synccit (syncs your reddit history between devices)
 
 Usage:
-  synccit [serve] [--db <path>] [--addr <addr>] [--allow-registration]
-  synccit user add <username> [--email <email>] [--password <pw> | --password-stdin]
-  synccit user list
-  synccit user passwd <username> [--password <pw> | --password-stdin]
-  synccit user delete <username>
-  synccit device add <username> "<device name>"
-  synccit device list <username>
-  synccit device revoke <username> <code>
+  synccit [serve] [--db <path>] [--addr <addr>] [--allow-registration] [--trusted-proxies <cidrs>]
+  synccit healthcheck [--addr <addr>]
+  synccit [--db <path>] user add <username> [--email <email>] [--password <pw> | --password-stdin]
+  synccit [--db <path>] user list
+  synccit [--db <path>] user passwd <username> [--password <pw> | --password-stdin]
+  synccit [--db <path>] user delete <username>
+  synccit [--db <path>] device add <username> "<device name>"
+  synccit [--db <path>] device list <username>
+  synccit [--db <path>] device revoke <username> <code>
   synccit help
 
-Configuration (environment, flags override on serve):
+Global flags:
+  --db <path>                  SQLite database path (accepted before or after any subcommand)
+
+Configuration (environment, flags override):
   SYNCCIT_DB                   SQLite database path (default ./synccit.db)
   SYNCCIT_ADDR                 Listen address (default :8080)
   SYNCCIT_ALLOW_REGISTRATION   "true"/"1" enables API account creation
                                (default: disabled; create users via the CLI)
+  SYNCCIT_TRUSTED_PROXIES      Comma-separated trusted proxy IPs/CIDRs for
+                               X-Forwarded-For / X-Real-IP (default: none)
 
 Examples:
   synccit user add james --email james@example.com
@@ -57,28 +63,130 @@ Examples:
   # then point your synccit client at https://your-host/api.php
 `
 
+// peelLeadingDB consumes leading --db <path> / --db=<path> flags from args.
+// It returns the last db value seen, whether --db was present, the remaining
+// args, and an error if a trailing --db has no value.
+func peelLeadingDB(args []string) (db string, set bool, rest []string, err error) {
+	rest = args
+	for len(rest) > 0 {
+		if rest[0] == "--db" {
+			if len(rest) < 2 {
+				return "", false, nil, errors.New("flag requires a value: --db")
+			}
+			db = rest[1]
+			set = true
+			rest = rest[2:]
+			continue
+		}
+		if strings.HasPrefix(rest[0], "--db=") {
+			db = strings.TrimPrefix(rest[0], "--db=")
+			set = true
+			rest = rest[1:]
+			continue
+		}
+		break
+	}
+	return db, set, rest, nil
+}
+
 // Run executes one CLI invocation and returns the process exit code.
 func Run(args []string, in io.Reader, out, errOut io.Writer) int {
 	if len(args) == 0 {
 		return runServe(nil, out, errOut)
 	}
-	switch args[0] {
+	dbOverride, dbSet, rest, err := peelLeadingDB(args)
+	if err != nil {
+		fmt.Fprintln(errOut, err)
+		return 2
+	}
+	if len(rest) == 0 {
+		return runServe(args, out, errOut)
+	}
+	switch rest[0] {
 	case "serve":
-		return runServe(args[1:], out, errOut)
+		serveArgs := rest[1:]
+		if dbSet {
+			serveArgs = append([]string{"--db", dbOverride}, serveArgs...)
+		}
+		return runServe(serveArgs, out, errOut)
+	case "healthcheck":
+		return runHealthcheck(rest[1:], out, errOut)
 	case "user":
-		return runUser(args[1:], in, out, errOut)
+		return runUser(rest[1:], dbOverride, in, out, errOut)
 	case "device":
-		return runDevice(args[1:], out, errOut)
+		return runDevice(rest[1:], dbOverride, out, errOut)
 	case "help", "--help", "-h":
 		fmt.Fprint(out, usageText)
 		return 0
 	default:
-		if strings.HasPrefix(args[0], "-") && args[0] != "--" {
+		if strings.HasPrefix(rest[0], "-") && rest[0] != "--" {
 			return runServe(args, out, errOut)
 		}
-		fmt.Fprintf(errOut, "unknown command: %s\n\n%s", args[0], usageText)
+		fmt.Fprintf(errOut, "unknown command: %s\n\n%s", rest[0], usageText)
 		return 2
 	}
+}
+
+// ---- healthcheck ----
+
+func healthcheckURL(addr string) (string, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", fmt.Errorf("invalid address %q: %w", addr, err)
+	}
+	if port == "" {
+		return "", fmt.Errorf("invalid address %q: missing port", addr)
+	}
+	switch host {
+	case "", "0.0.0.0":
+		host = "127.0.0.1"
+	case "::":
+		host = "::1"
+	}
+	return "http://" + net.JoinHostPort(host, port) + "/healthz", nil
+}
+
+func runHealthcheck(args []string, out, errOut io.Writer) int {
+	cfg, err := config.FromEnv()
+	if err != nil {
+		fmt.Fprintf(errOut, "config: %v\n", err)
+		return 2
+	}
+	fs := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	addr := fs.String("addr", cfg.Addr, "server listen address")
+	_ = fs.String("db", cfg.DBPath, "SQLite database path (unused)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(errOut, "unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+	u, err := healthcheckURL(*addr)
+	if err != nil {
+		fmt.Fprintf(errOut, "healthcheck: %v\n", err)
+		return 2
+	}
+	client := &http.Client{
+		Timeout:   3 * time.Second,
+		Transport: &http.Transport{Proxy: nil},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Get(u)
+	if err != nil {
+		fmt.Fprintf(errOut, "healthcheck: %v\n", err)
+		return 1
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintf(errOut, "healthcheck: unexpected status %s\n", resp.Status)
+		return 1
+	}
+	return 0
 }
 
 // ---- serve ----
@@ -102,18 +210,37 @@ func runServe(args []string, out, errOut io.Writer) int {
 
 func runServeWithContext(ctx context.Context, onShutdown func(), args []string, out, errOut io.Writer) int {
 	safeErr := &syncWriter{w: errOut}
-	cfg := config.FromEnv()
+	cfg, err := config.FromEnv()
+	if err != nil {
+		fmt.Fprintf(safeErr, "config: %v\n", err)
+		return 2
+	}
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(safeErr)
 	dbPath := fs.String("db", cfg.DBPath, "SQLite database path")
 	addr := fs.String("addr", cfg.Addr, "listen address")
 	allowReg := fs.Bool("allow-registration", cfg.AllowRegistration, "allow API account creation")
+	trustedProxiesFlag := fs.String("trusted-proxies", "", "comma-separated trusted proxy IPs/CIDRs (overrides SYNCCIT_TRUSTED_PROXIES)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if fs.NArg() > 0 {
 		fmt.Fprintf(safeErr, "unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
 		return 2
+	}
+	var trustedProxiesSet bool
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "trusted-proxies" {
+			trustedProxiesSet = true
+		}
+	})
+	if trustedProxiesSet {
+		proxies, err := config.ParseTrustedProxies(*trustedProxiesFlag)
+		if err != nil {
+			fmt.Fprintf(safeErr, "invalid --trusted-proxies: %v\n", err)
+			return 2
+		}
+		cfg.TrustedProxies = proxies
 	}
 	cfg.DBPath = *dbPath
 	cfg.Addr = *addr
@@ -135,8 +262,13 @@ func runServeWithContext(ctx context.Context, onShutdown func(), args []string, 
 
 	logger := slog.New(slog.NewTextHandler(safeErr, nil))
 	server := &http.Server{
-		Addr:              cfg.Addr,
-		Handler:           api.NewServer(st, cfg.AllowRegistration, api.WithLogger(logger)).Handler(),
+		Addr: cfg.Addr,
+		Handler: api.NewServer(
+			st,
+			cfg.AllowRegistration,
+			api.WithLogger(logger),
+			api.WithTrustedProxies(cfg.TrustedProxies),
+		).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -236,14 +368,21 @@ func splitArgs(args []string, valueFlags map[string]*string, boolFlags map[strin
 	return positionals, set, nil
 }
 
-func openStore(errOut io.Writer) *store.Store {
-	cfg := config.FromEnv()
+func openStore(dbOverride string, errOut io.Writer) (*store.Store, int) {
+	cfg, err := config.FromEnv()
+	if err != nil {
+		fmt.Fprintf(errOut, "config: %v\n", err)
+		return nil, 2
+	}
+	if dbOverride != "" {
+		cfg.DBPath = dbOverride
+	}
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {
 		fmt.Fprintf(errOut, "open database: %v\n", err)
-		return nil
+		return nil, 1
 	}
-	return st
+	return st, 0
 }
 
 // promptPassword returns the --password flag value when flagSet is true; when
@@ -302,7 +441,14 @@ func promptPassword(in io.Reader, out io.Writer, flagValue string, flagSet, from
 
 // ---- user ----
 
-func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
+func runUser(args []string, dbOverride string, in io.Reader, out, errOut io.Writer) int {
+	if extraDB, extraSet, peeled, err := peelLeadingDB(args); err != nil {
+		fmt.Fprintln(errOut, err)
+		return 2
+	} else if extraSet {
+		dbOverride = extraDB
+		args = peeled
+	}
 	if len(args) == 0 {
 		fmt.Fprint(errOut, usageText)
 		return 2
@@ -313,17 +459,18 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 
 	switch sub {
 	case "add":
+		dbPath := dbOverride
 		var email, password string
 		var passwordStdin bool
 		pos, set, err := splitArgs(rest,
-			map[string]*string{"email": &email, "password": &password},
+			map[string]*string{"db": &dbPath, "email": &email, "password": &password},
 			map[string]*bool{"password-stdin": &passwordStdin})
 		if err != nil {
 			fmt.Fprintln(errOut, err)
 			return 2
 		}
 		if len(pos) != 1 {
-			fmt.Fprintln(errOut, "usage: synccit user add <username> [--email <email>] [--password <pw> | --password-stdin]")
+			fmt.Fprintln(errOut, "usage: synccit user add <username> [--email <email>] [--password <pw> | --password-stdin] [--db <path>]")
 			return 2
 		}
 		username := pos[0]
@@ -338,9 +485,10 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 				fmt.Fprintln(errOut, msg)
 				return 1
 			}
-			st = openStore(errOut)
+			var code int
+			st, code = openStore(dbPath, errOut)
 			if st == nil {
-				return 1
+				return code
 			}
 			_, err := st.GetUserByUsername(ctx, username)
 			if err == nil {
@@ -362,9 +510,10 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 			return 1
 		}
 		if st == nil {
-			st = openStore(errOut)
+			var code int
+			st, code = openStore(dbPath, errOut)
 			if st == nil {
-				return 1
+				return code
 			}
 			_, err := st.GetUserByUsername(ctx, username)
 			if err == nil {
@@ -394,9 +543,19 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 		return 0
 
 	case "list":
-		st := openStore(errOut)
+		dbPath := dbOverride
+		pos, _, err := splitArgs(rest, map[string]*string{"db": &dbPath}, nil)
+		if err != nil {
+			fmt.Fprintln(errOut, err)
+			return 2
+		}
+		if len(pos) != 0 {
+			fmt.Fprintln(errOut, "usage: synccit user list [--db <path>]")
+			return 2
+		}
+		st, code := openStore(dbPath, errOut)
 		if st == nil {
-			return 1
+			return code
 		}
 		defer st.Close()
 		users, err := st.ListUsers(ctx)
@@ -411,23 +570,24 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 		return 0
 
 	case "passwd":
+		dbPath := dbOverride
 		var password string
 		var passwordStdin bool
 		pos, set, err := splitArgs(rest,
-			map[string]*string{"password": &password},
+			map[string]*string{"db": &dbPath, "password": &password},
 			map[string]*bool{"password-stdin": &passwordStdin})
 		if err != nil {
 			fmt.Fprintln(errOut, err)
 			return 2
 		}
 		if len(pos) != 1 {
-			fmt.Fprintln(errOut, "usage: synccit user passwd <username> [--password <pw> | --password-stdin]")
+			fmt.Fprintln(errOut, "usage: synccit user passwd <username> [--password <pw> | --password-stdin] [--db <path>]")
 			return 2
 		}
 		username := pos[0]
-		st := openStore(errOut)
+		st, code := openStore(dbPath, errOut)
 		if st == nil {
-			return 1
+			return code
 		}
 		defer st.Close()
 		u, err := st.GetUserByUsername(ctx, username)
@@ -461,14 +621,20 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 		return 0
 
 	case "delete":
-		if len(rest) < 1 {
-			fmt.Fprintln(errOut, "usage: synccit user delete <username>")
+		dbPath := dbOverride
+		pos, _, err := splitArgs(rest, map[string]*string{"db": &dbPath}, nil)
+		if err != nil {
+			fmt.Fprintln(errOut, err)
 			return 2
 		}
-		username := rest[0]
-		st := openStore(errOut)
+		if len(pos) != 1 {
+			fmt.Fprintln(errOut, "usage: synccit user delete <username> [--db <path>]")
+			return 2
+		}
+		username := pos[0]
+		st, code := openStore(dbPath, errOut)
 		if st == nil {
-			return 1
+			return code
 		}
 		defer st.Close()
 		u, err := st.GetUserByUsername(ctx, username)
@@ -493,7 +659,14 @@ func runUser(args []string, in io.Reader, out, errOut io.Writer) int {
 
 // ---- device ----
 
-func runDevice(args []string, out, errOut io.Writer) int {
+func runDevice(args []string, dbOverride string, out, errOut io.Writer) int {
+	if extraDB, extraSet, peeled, err := peelLeadingDB(args); err != nil {
+		fmt.Fprintln(errOut, err)
+		return 2
+	} else if extraSet {
+		dbOverride = extraDB
+		args = peeled
+	}
 	if len(args) == 0 {
 		fmt.Fprint(errOut, usageText)
 		return 2
@@ -504,15 +677,21 @@ func runDevice(args []string, out, errOut io.Writer) int {
 
 	switch sub {
 	case "add":
-		if len(rest) < 2 {
-			fmt.Fprintln(errOut, `usage: synccit device add <username> "<device name>"`)
+		dbPath := dbOverride
+		pos, _, err := splitArgs(rest, map[string]*string{"db": &dbPath}, nil)
+		if err != nil {
+			fmt.Fprintln(errOut, err)
 			return 2
 		}
-		username := rest[0]
-		deviceName := strings.Join(rest[1:], " ")
-		st := openStore(errOut)
+		if len(pos) < 2 {
+			fmt.Fprintln(errOut, `usage: synccit device add <username> "<device name>" [--db <path>]`)
+			return 2
+		}
+		username := pos[0]
+		deviceName := strings.Join(pos[1:], " ")
+		st, code := openStore(dbPath, errOut)
 		if st == nil {
-			return 1
+			return code
 		}
 		defer st.Close()
 		u, err := st.GetUserByUsername(ctx, username)
@@ -525,14 +704,14 @@ func runDevice(args []string, out, errOut io.Writer) int {
 			return 1
 		}
 		const maxAuthCodeAttempts = 5
-		var code string
+		var codeVal string
 		for attempt := 0; attempt < maxAuthCodeAttempts; attempt++ {
-			code, err = auth.GenerateAuthCode()
+			codeVal, err = auth.GenerateAuthCode()
 			if err != nil {
 				fmt.Fprintf(errOut, "generate code: %v\n", err)
 				return 1
 			}
-			err = st.InsertAuthCode(ctx, u.ID, u.Username, code, deviceName, time.Now().Unix(), "cli")
+			err = st.InsertAuthCode(ctx, u.ID, u.Username, codeVal, deviceName, time.Now().Unix(), "cli")
 			if err == nil {
 				break
 			}
@@ -545,18 +724,24 @@ func runDevice(args []string, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "add device: failed to generate unique auth code after %d attempts\n", maxAuthCodeAttempts)
 			return 1
 		}
-		fmt.Fprintf(out, "auth code for %s (%s): %s\n", username, deviceName, code)
+		fmt.Fprintf(out, "auth code for %s (%s): %s\n", username, deviceName, codeVal)
 		return 0
 
 	case "list":
-		if len(rest) < 1 {
-			fmt.Fprintln(errOut, "usage: synccit device list <username>")
+		dbPath := dbOverride
+		pos, _, err := splitArgs(rest, map[string]*string{"db": &dbPath}, nil)
+		if err != nil {
+			fmt.Fprintln(errOut, err)
 			return 2
 		}
-		username := rest[0]
-		st := openStore(errOut)
+		if len(pos) != 1 {
+			fmt.Fprintln(errOut, "usage: synccit device list <username> [--db <path>]")
+			return 2
+		}
+		username := pos[0]
+		st, code := openStore(dbPath, errOut)
 		if st == nil {
-			return 1
+			return code
 		}
 		defer st.Close()
 		if _, err := st.GetUserByUsername(ctx, username); err != nil {
@@ -579,14 +764,20 @@ func runDevice(args []string, out, errOut io.Writer) int {
 		return 0
 
 	case "revoke":
-		if len(rest) < 2 {
-			fmt.Fprintln(errOut, "usage: synccit device revoke <username> <code>")
+		dbPath := dbOverride
+		pos, _, err := splitArgs(rest, map[string]*string{"db": &dbPath}, nil)
+		if err != nil {
+			fmt.Fprintln(errOut, err)
 			return 2
 		}
-		username, code := rest[0], rest[1]
-		st := openStore(errOut)
+		if len(pos) != 2 {
+			fmt.Fprintln(errOut, "usage: synccit device revoke <username> <code> [--db <path>]")
+			return 2
+		}
+		username, authCode := pos[0], pos[1]
+		st, code := openStore(dbPath, errOut)
 		if st == nil {
-			return 1
+			return code
 		}
 		defer st.Close()
 		u, err := st.GetUserByUsername(ctx, username)
@@ -598,7 +789,7 @@ func runDevice(args []string, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "lookup user: %v\n", err)
 			return 1
 		}
-		n, err := st.DeleteAuthCode(ctx, u.ID, u.Username, code)
+		n, err := st.DeleteAuthCode(ctx, u.ID, u.Username, authCode)
 		if err != nil {
 			fmt.Fprintf(errOut, "revoke device: %v\n", err)
 			return 1
@@ -607,7 +798,7 @@ func runDevice(args []string, out, errOut io.Writer) int {
 			fmt.Fprintln(errOut, "auth code not found")
 			return 1
 		}
-		fmt.Fprintf(out, "auth code %s for %s revoked\n", code, username)
+		fmt.Fprintf(out, "auth code %s for %s revoked\n", authCode, username)
 		return 0
 	}
 	fmt.Fprintf(errOut, "unknown device subcommand: %s\n", sub)

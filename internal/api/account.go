@@ -56,7 +56,7 @@ func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	now := s.nowUnix()
 	if sess.LastLogin == 0 || now-sess.LastLogin >= activityTouchInterval {
-		if touchErr := s.store.TouchLoginUsage(r.Context(), sess.ID, sess.UserID, now, remoteIP(r)); touchErr != nil {
+		if touchErr := s.store.TouchLoginUsage(r.Context(), sess.ID, sess.UserID, now, s.clientIP(r)); touchErr != nil {
 			s.logger.Warn("touch login usage failed", "op", "TouchLoginUsage", "err", touchErr)
 		}
 	}
@@ -144,7 +144,7 @@ func (s *Server) accountLogin(w http.ResponseWriter, r *http.Request, req *reque
 		writeError(w, f, "database error")
 		return
 	}
-	if err := s.store.RecordLogin(r.Context(), u.ID, token, s.nowUnix(), remoteIP(r)); err != nil {
+	if err := s.store.RecordLogin(r.Context(), u.ID, token, s.nowUnix(), s.clientIP(r)); err != nil {
 		s.writeStoreError(w, f, "record login failed", "RecordLogin", err)
 		return
 	}
